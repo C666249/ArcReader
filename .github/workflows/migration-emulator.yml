@@ -14,7 +14,7 @@ concurrency:
   group: arc-reader-v2217-emulator
   cancel-in-progress: true
 jobs:
-  smoke:
+  build-x86:
     if: github.repository == 'C666249/ArcReader' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event.workflow_run.conclusion == 'success')
     timeout-minutes: 65
     runs-on: ubuntu-latest
@@ -53,6 +53,57 @@ jobs:
           "$tools/aapt" dump badging "$RUNNER_TEMP/emulator.apk" > evidence/apk-badging.txt
           grep -F "name='com.c666249.arc_reader' versionCode='28' versionName='2.2.17'" evidence/apk-badging.txt
           grep -F "'x86_64'" evidence/apk-badging.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-2217-x86-debug-build
+          path: |
+            ${{ runner.temp }}/emulator.apk
+            evidence/
+          if-no-files-found: error
+          retention-days: 7
+  smoke:
+    needs: build-x86
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arc-2217-x86-debug-build
+          path: qa
+      - name: Prepare APK and verify emulator disk space
+        run: |
+          set -euo pipefail
+          find qa -type f
+          apk="$(find qa -type f -name emulator.apk -print -quit)"
+          test -n "$apk"
+          mv "$apk" "$RUNNER_TEMP/emulator.apk"
+          mkdir -p evidence
+          find qa -type f -name '*.txt' -exec cp {} evidence/ \;
+          df -h "$ANDROID_HOME"
+          df -Pk "$ANDROID_HOME" | awk 'NR == 2 {exit ($4 < 8000000)}'
+      - name: Write emulator smoke script
+        run: |
+          cat > "$RUNNER_TEMP/arc-smoke.sh" <<'SH'
+          set -euo pipefail
+          adb logcat -c
+          adb install "$RUNNER_TEMP/emulator.apk"
+          adb shell am start -W -n com.c666249.arc_reader/org.mewx.wenku8_flutter.MainActivity | tee evidence/launch.txt
+          grep -F 'Status: ok' evidence/launch.txt
+          sleep 5
+          adb shell pidof com.c666249.arc_reader
+          adb shell dumpsys activity activities > evidence/activity-first.txt
+          grep -E 'topResumedActivity.*com.c666249.arc_reader|mResumedActivity.*com.c666249.arc_reader' evidence/activity-first.txt
+          adb exec-out screencap -p > evidence/cold-start.png
+          adb shell am force-stop com.c666249.arc_reader
+          adb shell am start -W -n com.c666249.arc_reader/org.mewx.wenku8_flutter.MainActivity
+          sleep 3
+          adb shell pidof com.c666249.arc_reader
+          adb logcat -d -s AndroidRuntime flutter > evidence/runtime-log.txt
+          ! grep -E 'FATAL EXCEPTION|Unhandled Exception' evidence/runtime-log.txt
+          adb shell dumpsys package com.c666249.arc_reader > evidence/installed-package.txt
+          grep -F 'versionCode=28' evidence/installed-package.txt
+          grep -F 'versionName=2.2.17' evidence/installed-package.txt
+          SH
       - name: Enable GitHub runner KVM access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
@@ -64,27 +115,7 @@ jobs:
           target: google_apis
           arch: x86_64
           disable-animations: false
-          script: |
-            set -eu
-            set -o pipefail
-            adb logcat -c
-            adb install "$RUNNER_TEMP/emulator.apk"
-            adb shell am start -W -n com.c666249.arc_reader/org.mewx.wenku8_flutter.MainActivity | tee evidence/launch.txt
-            grep -F 'Status: ok' evidence/launch.txt
-            sleep 5
-            adb shell pidof com.c666249.arc_reader
-            adb shell dumpsys activity activities > evidence/activity-first.txt
-            grep -E 'topResumedActivity.*com.c666249.arc_reader|mResumedActivity.*com.c666249.arc_reader' evidence/activity-first.txt
-            adb exec-out screencap -p > evidence/cold-start.png
-            adb shell am force-stop com.c666249.arc_reader
-            adb shell am start -W -n com.c666249.arc_reader/org.mewx.wenku8_flutter.MainActivity
-            sleep 3
-            adb shell pidof com.c666249.arc_reader
-            adb logcat -d -s AndroidRuntime flutter > evidence/runtime-log.txt
-            ! grep -E 'FATAL EXCEPTION|Unhandled Exception' evidence/runtime-log.txt
-            adb shell dumpsys package com.c666249.arc_reader > evidence/installed-package.txt
-            grep -F 'versionCode=28' evidence/installed-package.txt
-            grep -F 'versionName=2.2.17' evidence/installed-package.txt
+          script: bash "$RUNNER_TEMP/arc-smoke.sh"
       - name: Private emulator evidence (not a Stable signature or update test)
         uses: actions/upload-artifact@v4
         if: always()
