@@ -38,8 +38,8 @@ void main() {
     final key = '${tmp.path}/key.pem';
     final generate = await Process.run('openssl', [
       'req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-      '-subj', '/CN=api.github.com',
-      '-addext', 'subjectAltName=DNS:api.github.com,DNS:github.com,DNS:release-assets.githubusercontent.com',
+      '-subj', '/CN=localhost',
+      '-addext', 'subjectAltName=DNS:localhost',
       '-out', cert, '-keyout', key,
     ]);
     expect(generate.exitCode, 0, reason: 'Create ephemeral local TLS fixture');
@@ -86,7 +86,8 @@ void main() {
       final client = HttpClient(context: clientContext);
       client.findProxy = (_) => 'DIRECT';
       client.connectionFactory = (url, proxyHost, proxyPort) =>
-          Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+          SecureSocket.startConnect('localhost', server.port,
+            context: clientContext);
       return client;
     });
     final update = (await source.latest())!;
