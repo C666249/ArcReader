@@ -1,0 +1,43 @@
+name: Arc Reader 2.2.18 download QA
+on:
+  push:
+    branches: [qa/v2.2.18-download-reliability]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: arc-reader-download-qa
+  cancel-in-progress: true
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/arc_chapter_downloads.dart lib/offline_repository.dart lib/updates/app_updates.dart test/arc_update_channel_test.dart
+      - run: flutter test test/arc_reader_sources_test.dart test/arc_navigation_test.dart test/arc_reader_launch_test.dart test/arc_brightness_gauge_test.dart test/arc_update_channel_test.dart
+      - name: Build unsigned ARM64 candidate only
+        env:
+          ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
+        run: flutter build apk --release --target-platform android-arm64
+      - name: Validate candidate package identity
+        run: |
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$tools/aapt" dump badging build/app/outputs/flutter-apk/app-release.apk | grep -F "name='com.c666249.arc_reader' versionCode='29' versionName='2.2.18'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-reader-2218-UNSIGNED-QA
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 3
