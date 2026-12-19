@@ -36,6 +36,9 @@ class ArcChapterJob {
   String retryNotice = '';
   String format;
   int retryCount = 0;
+  int activeWorkers = 0;
+  int parallelLimit = 2;
+  int failedChapters = 0;
   DateTime? nextRetryAt;
   int transferredBytes = 0;
   double speedBytesPerSecond = 0;
@@ -96,7 +99,7 @@ class ArcChapterJob {
         book: book,
         status: switch (raw['status']) {
           'queued' || 'running' || null => 'queued',
-          'failed' => 'waiting',
+          'failed' => 'failed',
           'paused' when ((raw['error'] ?? '').toString().contains('HTTP 429') ||
               (raw['error'] ?? '').toString().contains('HTTP 502') ||
               (raw['error'] ?? '').toString().contains('书源限制批量访问') ||
@@ -256,7 +259,7 @@ class ArcChapterQueue extends ChangeNotifier {
         return item;
       },
     );
-    if (job.status == 'complete') return job;
+    if (job.status == 'complete' || _active.contains(job.id)) return job;
     _books = books;
     _library = library;
     _retryTimers.remove(job.id)?.cancel();
@@ -323,8 +326,8 @@ class ArcChapterQueue extends ChangeNotifier {
         await _save();
       }
       final folder = await _folder(job.id);
-      // Resume from verified chapter files. Two workers overlap network
-      // latency without issuing unbounded requests against source servers.
+      // Resume from committed chapter files. Adaptive bounded workers share
+      // the original per-host request gate and honor source cooldowns.
       File chapterFile(int i) =>
           File('${folder.path}/c${i.toString().padLeft(5, '0')}.txt');
       final ready = List<bool>.filled(job.count, false);
@@ -340,16 +343,24 @@ class ArcChapterQueue extends ChangeNotifier {
       await _save();
       var nextIndex = 0;
       var sinceCheckpoint = 0;
-      Object? firstFailure;
-      Future<void> worker() async {
-        while (job.status != 'paused' && firstFailure == null) {
-          if (nextIndex >= job.count) return;
-          final i = nextIndex++;
-          if (ready[i]) continue;
+      final failures = <int, Object>{};
+      Object? storageFailure;
+      var healthy = 0;
+      job.failedChapters = 0;
+      job.parallelLimit = 2;
+      job.activeWorkers = 0;
+      void reduceConcurrency() {
+        healthy = 0;
+        job.parallelLimit = (job.parallelLimit ~/ 2).clamp(1, 10).toInt();
+      }
+      bool canContinue() => job.status == 'running' && jobs.contains(job);
+      Future<void> downloadChapter(int i) async {
+        try {
+          if (!canContinue()) return;
           String? data;
           Object? lastError;
           for (var retry = 0; retry < 5; retry++) {
-            if (job.status == 'paused') return;
+            if (!canContinue()) return;
             try {
               data = await provider.content(job.chapters[i]);
               job.retryNotice = '';
@@ -364,6 +375,7 @@ class ArcChapterQueue extends ChangeNotifier {
                   message.contains('HTTP 503') ||
                   message.contains('HTTP 504') ||
                   e is SocketException || e is TimeoutException;
+              if (recoverable) reduceConcurrency();
               if (!recoverable || retry == 4) break;
               job.retryNotice = limited
                   ? '书源限流（HTTP 429），正在按站点要求冷却重试'
@@ -375,10 +387,17 @@ class ArcChapterQueue extends ChangeNotifier {
               );
             }
           }
+          if (!canContinue()) return;
           if (data == null) {
-            job.retryNotice = '';
-            firstFailure ??=
-                FormatException('第${i + 1}章失败（可续传）：$lastError');
+            failures[i] = lastError ?? const FormatException('空响应');
+            job.failedChapters = failures.length;
+            notifyListeners();
+            return;
+          }
+          if (data.trim().length < 20) {
+            failures[i] = const FormatException('章节正文过短');
+            job.failedChapters = failures.length;
+            notifyListeners();
             return;
           }
           // The temporary file is never treated as a completed chapter.
@@ -388,21 +407,46 @@ class ArcChapterQueue extends ChangeNotifier {
           await temporary.rename(part.path);
           ready[i] = true;
           job.completed++;
-          job.retryCount = 0;
+          healthy++;
+          if (healthy >= 12 && job.parallelLimit < 10) {
+            job.parallelLimit = (job.parallelLimit + 2).clamp(1, 10).toInt();
+            healthy = 0;
+          }
           notifyListeners();
           sinceCheckpoint++;
           if (sinceCheckpoint >= 8) {
             sinceCheckpoint = 0;
             await _save();
           }
+        } catch (e) {
+          storageFailure ??= e;
         }
       }
-      await Future.wait<void>([for (var i = 0; i < 2; i++) worker()]);
-      await _save();
-      if (firstFailure != null && job.status != 'paused') {
-        throw firstFailure!;
+      final inFlight = <Future<void>>{};
+      while (canContinue() && storageFailure == null && nextIndex < job.count) {
+        while (canContinue() && storageFailure == null &&
+            inFlight.length < job.parallelLimit && nextIndex < job.count) {
+          final i = nextIndex++;
+          if (ready[i]) continue;
+          late final Future<void> task;
+          task = downloadChapter(i).whenComplete(() {
+            inFlight.remove(task);
+            job.activeWorkers = inFlight.length;
+          });
+          inFlight.add(task);
+          job.activeWorkers = inFlight.length;
+        }
+        if (inFlight.isNotEmpty) await Future.any<void>(inFlight);
       }
-      if (job.status == 'paused') {
+      await Future.wait<void>(inFlight.toList());
+      job.activeWorkers = 0;
+      await _save();
+      if (storageFailure != null && canContinue()) throw storageFailure!;
+      if (failures.isNotEmpty && canContinue()) {
+        final first = failures.entries.first;
+        throw FormatException('剩余 ${failures.length} 章未完成，第${first.key + 1}章：${first.value}（已保存其他章节）');
+      }
+      if (!canContinue()) {
         await _save();
         return;
       }
@@ -463,10 +507,20 @@ class ArcChapterQueue extends ChangeNotifier {
       job.retryCount = 0;
       await _save();
     } catch (e) {
-      if (job.status != 'paused') {
-        await _scheduleRetry(job, e);
+      if (job.status != 'paused' && jobs.contains(job)) {
+        final message = e.toString();
+        if (message.contains('超过 3000') || message.contains('超过 45MB') ||
+            e is FileSystemException) {
+          job.status = 'failed';
+          job.error = message;
+          job.nextRetryAt = null;
+          await _save();
+        } else {
+          await _scheduleRetry(job, e);
+        }
       }
     } finally {
+      job.activeWorkers = 0;
       _active.remove(job.id);
       notifyListeners();
       _runNext();
@@ -648,7 +702,9 @@ class _ArcChapterDownloadPageState extends State<ArcChapterDownloadPage> {
         DateTime.now().difference(last) > const Duration(seconds: 3);
     final current = stalled ? 0 : job.speedBytesPerSecond;
     return '速度 ' + _formatBytes(current) + '/s · 已接收 ' +
-        _formatBytes(job.transferredBytes);
+        _formatBytes(job.transferredBytes) +
+        ' · 并发 ${job.activeWorkers}/${job.parallelLimit}' +
+        (job.failedChapters == 0 ? '' : ' · 待补 ${job.failedChapters} 章');
   }
 
   String _status(ArcChapterJob job) => switch (job.status) {
