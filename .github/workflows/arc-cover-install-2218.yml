@@ -53,8 +53,13 @@ jobs:
           flutter build apk --release --target-platform android-x64 --build-name "$ARC_VERSION" --build-number "$ARC_CODE"
           sdk="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
           apk=build/app/outputs/flutter-apk/app-release.apk
-          got="$("$sdk/apksigner" verify --print-certs "$apk" | awk -F': ' '/certificate SHA-256 digest:/ {print $2}')"
-          [[ "$got" == "$(cat android/release-cert.sha256)" ]]
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" 2>&1 | tee "$RUNNER_TEMP/signer-verification.txt"
+          got="$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$/\1/p' "$RUNNER_TEMP/signer-verification.txt")"
+          expected="$(tr -d '[:space:]' < android/release-cert.sha256)"
+          if ! [[ "$expected" =~ ^[a-f0-9]{64}$ && "${got,,}" == "$expected" ]]; then
+            echo "::error::APK signer check failed (expected public SHA-256: $expected; observed signer digest: $got)"
+            exit 1
+          fi
           "$sdk/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
           grep -F "name='com.c666249.arc_reader' versionCode='$ARC_CODE' versionName='$ARC_VERSION'" "$RUNNER_TEMP/badging"
           grep -F "'x86_64'" "$RUNNER_TEMP/badging"
