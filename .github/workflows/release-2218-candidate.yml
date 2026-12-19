@@ -1,0 +1,85 @@
+name: Arc Reader 2.2.18 release candidate
+on:
+  push:
+    branches: [release/v2.2.18]
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Build with configured permanent signing credentials
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: arc-reader-2218-release-candidate
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.repository == 'C666249/ArcReader' && github.ref == 'refs/heads/release/v2.2.18'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
+      - name: Check release integration
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib/main.dart lib/pages.dart lib/updates lib/arc_chapter_downloads.dart lib/offline_repository.dart test/arc_update_channel_test.dart
+          flutter test test/arc_reader_sources_test.dart test/arc_navigation_test.dart test/arc_reader_launch_test.dart test/arc_brightness_gauge_test.dart test/arc_update_channel_test.dart
+      - name: Build and verify Android candidate
+        env:
+          SIGN: ${{ inputs.sign == true }}
+          KEYSTORE: ${{ inputs.sign == true && secrets.ARC_READER_KEYSTORE_BASE64 || '' }}
+          STORE_PASS: ${{ inputs.sign == true && secrets.ARC_READER_STORE_PASSWORD || '' }}
+          KEY_PASS: ${{ inputs.sign == true && secrets.ARC_READER_KEY_PASSWORD || '' }}
+          KEY_ALIAS: ${{ inputs.sign == true && secrets.ARC_READER_KEY_ALIAS || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          store="$RUNNER_TEMP/arc-release.p12"
+          trap 'rm -f -- "$store" android/key.properties' EXIT
+          if [[ "$SIGN" == true ]]; then
+            if [[ -z "$KEYSTORE" || -z "$STORE_PASS" || -z "$KEY_PASS" || -z "$KEY_ALIAS" || ! -f android/release-cert.sha256 ]]; then
+              echo 'Permanent signing Secrets and public certificate fingerprint are required.' >&2
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE" | base64 --decode > "$store"
+            printf 'storeFile=%s\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' "$store" "$STORE_PASS" "$KEY_PASS" "$KEY_ALIAS" > android/key.properties
+            unset KEYSTORE STORE_PASS KEY_PASS KEY_ALIAS
+          else
+            export ORG_GRADLE_PROJECT_arcReaderUnsignedStaging=true
+          fi
+          flutter build apk --release --target-platform android-arm64
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          mkdir -p verified
+          "$tools/aapt" dump badging "$apk" > verified/apk-badging.txt
+          grep -F "name='com.c666249.arc_reader' versionCode='29' versionName='2.2.18'" verified/apk-badging.txt
+          grep -F "'arm64-v8a'" verified/apk-badging.txt
+          if [[ "$SIGN" == true ]]; then
+            "$tools/apksigner" verify --print-certs "$apk" > verified/apk-certificates.txt
+            expected="$(tr -d '[:space:]' < android/release-cert.sha256)"
+            actual="$(awk -F': ' '/certificate SHA-256 digest:/ {print $2}' verified/apk-certificates.txt)"
+            [[ "$expected" =~ ^[a-f0-9]{64}$ && "$actual" == "$expected" ]]
+            cp "$apk" verified/ArcReader-V2.2.18-Stable-arm64.apk
+          else
+            cp "$apk" verified/ArcReader-V2.2.18-QA-UNSIGNED-arm64.apk
+          fi
+          (cd verified && sha256sum ./*.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.sign == true && 'arc-2218-signed-candidate' || 'arc-2218-unsigned-candidate' }}
+          path: verified/
+          if-no-files-found: error
+          retention-days: 7
