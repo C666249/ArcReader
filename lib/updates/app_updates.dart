@@ -452,6 +452,147 @@ class GithubUpdateSource implements UpdateSource {
     }
   }
 
+
+  bool _allowedDownloadUri(Uri url) =>
+      url.scheme == 'https' &&
+      url.userInfo.isEmpty &&
+      url.port == 443 &&
+      (gateway != null
+          ? {gateway!.host}
+          : const {
+              'github.com',
+              'release-assets.githubusercontent.com',
+              'objects.githubusercontent.com',
+            }).contains(url.host);
+
+  /// Range requests are optional. Only one immutable object version can be
+  /// joined, and the release digest is verified before returning any APK.
+  Future<bool> _tryRangeDownload(
+    UpdateAsset asset, File file, UpdateDownload task,
+    void Function(int bytes) progress,
+  ) async {
+    if (gateway != null || repository.toLowerCase() != 'c666249/arcreader' ||
+        asset.digest == null || asset.size < 4 * 1024 * 1024) return false;
+    final client = _clientFactory()
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..autoUncompress = false;
+    task._client = client;
+    Directory? scratch;
+    try {
+      var url = asset.url;
+      String? etag;
+      for (var n = 0; n < 6; n++) {
+        task.check();
+        if (!_allowedDownloadUri(url)) return false;
+        final head = await client.headUrl(url).timeout(const Duration(seconds: 8));
+        head.followRedirects = false;
+        head.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+        final response = await head.close().timeout(const Duration(seconds: 8));
+        final location = response.headers.value(HttpHeaders.locationHeader);
+        final version = response.headers.value(HttpHeaders.etagHeader);
+        final acceptsRanges =
+            response.headers.value('accept-ranges')?.toLowerCase() == 'bytes';
+        final size = response.contentLength;
+        await response.drain<void>().timeout(const Duration(seconds: 8));
+        if (const [301, 302, 303, 307, 308].contains(response.statusCode) &&
+            location != null) {
+          url = url.resolve(location);
+          continue;
+        }
+        if (response.statusCode != 200 || !acceptsRanges || size != asset.size ||
+            version == null || !version.startsWith('"') ||
+            !version.endsWith('"')) return false;
+        etag = version;
+        break;
+      }
+      if (etag == null) return false;
+      final work = await file.parent.createTemp('.arc-ranges-');
+      scratch = work;
+      final files = List.generate(4, (i) => File(
+        '${work.path}${Platform.pathSeparator}part-$i',
+      ));
+      final received = List.filled(4, 0);
+      Future<void> fetch(int i) async {
+        task.check();
+        final start = asset.size * i ~/ 4;
+        final end = asset.size * (i + 1) ~/ 4 - 1;
+        final length = end - start + 1;
+        final req = await client.getUrl(url).timeout(const Duration(seconds: 8));
+        req.followRedirects = false;
+        req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+        req.headers.set('if-match', etag!);
+        final response = await req.close().timeout(const Duration(seconds: 15));
+        if (response.statusCode != 206 || response.contentLength != length ||
+            response.headers.value('content-range') !=
+                'bytes $start-$end/${asset.size}' ||
+            response.headers.value(HttpHeaders.etagHeader) != etag ||
+            !{null, 'identity'}.contains(
+              response.headers.value(HttpHeaders.contentEncodingHeader))) {
+          throw const HttpException('Range unavailable or changed');
+        }
+        final output = await files[i].open(mode: FileMode.write);
+        try {
+          await for (final chunk in response.timeout(const Duration(seconds: 20))) {
+            task.check();
+            received[i] += chunk.length;
+            if (received[i] > length) throw const HttpException('Range overflow');
+            await output.writeFrom(chunk);
+            progress(received.fold<int>(0, (a, b) => a + b));
+          }
+          if (received[i] != length) throw const HttpException('Range incomplete');
+        } finally {
+          await output.close();
+        }
+      }
+
+      Future<void> guardedFetch(int index) async {
+        try {
+          await fetch(index);
+        } catch (_) {
+          client.close(force: true);
+          rethrow;
+        }
+      }
+
+      await Future.wait(List.generate(files.length, guardedFetch));
+      task.check();
+      final output = await file.open(mode: FileMode.write);
+      final digest = _DigestSink();
+      final hashing = sha256.startChunkedConversion(digest);
+      try {
+        for (final part in files) {
+          await for (final chunk in part.openRead()) {
+            task.check();
+            hashing.add(chunk);
+            await output.writeFrom(chunk);
+          }
+        }
+        hashing.close();
+        if (digest.value.toString() != asset.digest) {
+          throw const FormatException('安装包校验失败，请重新下载');
+        }
+        return true;
+      } finally {
+        await output.close();
+      }
+    } on IOException {
+      task.check();
+      if (await file.exists()) await file.delete();
+      progress(0);
+      return false;
+    } on TimeoutException {
+      task.check();
+      if (await file.exists()) await file.delete();
+      progress(0);
+      return false;
+    } finally {
+      client.close(force: true);
+      task._client = null;
+      await scratch?.delete(recursive: true);
+    }
+  }
+
   @override
   Future<void> download(
     UpdateAsset asset,
@@ -475,6 +616,8 @@ class GithubUpdateSource implements UpdateSource {
         throw const FormatException('更新文件已变化，请重新检查版本后下载');
       }
     }
+    if (await _tryRangeDownload(asset, file, task, progress)) return;
+    task.check();
     final client = _clientFactory()
       ..connectionTimeout = Duration(seconds: gateway == null ? 15 : 4);
     task._client = client;
