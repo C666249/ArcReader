@@ -1,0 +1,71 @@
+name: Arc Reader Flutter snapshot path control
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/audit-v2217-path.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  path-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6675c9dad8a1a9d223d8f656b436f89a611657b0
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          channel: stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: arc-reader-2217-migration-unsigned
+          path: validated
+          run-id: 50504547542
+          github-token: ${{ github.token }}
+      - name: Rebuild independent source at historical CI project path
+        env:
+          ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
+          GRADLE_OPTS: '-Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false'
+        run: |
+          set -euo pipefail
+          # Only reproduce the directory name on this private, disposable runner.
+          # Do not checkout FMV or patch the application.
+          historical="$RUNNER_WORKSPACE/../FMV/FMV/upstream"
+          mkdir -p "$historical"
+          historical="$(realpath "$historical")"
+          printf 'Historical-shaped absolute path: %s\n' "$historical"
+          rsync -a --exclude='/.git' "$GITHUB_WORKSPACE/candidate/" "$historical/"
+          cp validated/pubspec.resolved.lock "$historical/pubspec.lock"
+          cd "$historical"
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/path-control.apk"
+      - name: Compare the Dart AOT snapshot across builds
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 --max-time 90 'https://github.com/C666249/FMV/releases/download/arc-reader-v2.2.17-staging-45131012975/ArcReader-Native-v2.2.17-ARM64-UNSIGNED.apk' -o reference.apk
+          echo 'e3e889d642ede80f2ae5a23efd60b49790ed418ee06903e751a5132f3897d4d8  reference.apk' | sha256sum -c
+          python3 - <<'PY'
+          import hashlib, os
+          from zipfile import ZipFile
+          files = ['reference.apk','validated/ArcReader-v2.2.17-ARM64-UNSIGNED.apk', os.environ['RUNNER_TEMP']+'/path-control.apk']
+          data=[]
+          for path in files:
+              with ZipFile(path) as z:
+                  a=z.read('lib/arm64-v8a/libapp.so')
+              print(path, len(a), hashlib.sha256(a).hexdigest())
+              data.append(a)
+          old, previous, result = data
+          print('Historical APK Dart binary equals rebuild at historical path:',old==result)
+          print('Ordinary independent build Dart binary equals historical-path build:',previous==result)
+          print('Original differing positions:',sum(a != b for a,b in zip(old,previous)))
+          print('Remaining differing positions:',sum(a != b for a,b in zip(old,result)))
+          PY
