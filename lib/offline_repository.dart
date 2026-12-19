@@ -565,6 +565,7 @@ class OfflineNovelRepository extends FrameChangeNotifier
       job.phase = DownloadPhase.downloading;
       _changed(job.novel.id);
       final cachedIllustrations = <String>{};
+      final failed = <String, Object>{};
       for (final chapter in selected) {
         if (!_current(job)) return;
         job.failedChapter = chapter.title;
@@ -631,9 +632,21 @@ class OfflineNovelRepository extends FrameChangeNotifier
           job.cachingIllustrations = false;
           job.completed++;
           _changed(job.novel.id);
+        } catch (error) {
+          if (!_current(job)) return;
+          failed[chapter.title] = error;
+          // Preserve readable chapters and continue to the next chapter.
+          // A retry checks the cache and requests only missing bodies/media.
         } finally {
           _releaseRequest(request);
         }
+      }
+      if (failed.isNotEmpty) {
+        job.failedChapter = failed.keys.first;
+        job.error = FormatException('剩余 ${failed.length} 章或插图未完整缓存：${failed.values.first}');
+        job.phase = DownloadPhase.failed;
+        _changed(job.novel.id);
+        return;
       }
       job.failedChapter = null;
       job.phase = DownloadPhase.completed;
