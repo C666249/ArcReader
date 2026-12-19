@@ -32,30 +32,61 @@ jobs:
           for lib in ['libapp.so','libdartjni.so','libmobi.so','libwenku_mobi.so']:
               print('\n'+lib)
               values = []
+              ranges = []
               for source, z in [('reference', r),('candidate', c)]:
                   data = z.read('lib/arm64-v8a/'+lib)
                   with tempfile.NamedTemporaryFile(suffix='.so') as f:
                       f.write(data); f.flush()
                       info = subprocess.check_output(['readelf','-W','-S',f.name],text=True)
                       sections = {}
+                      offsets = {}
                       for line in info.splitlines():
                           m = re.match(r'^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+(\w+)\s+(\w+)\s+(\w+)\s+[0-9a-f]+\s+([A-Z]*)\s',line)
                           if not m: continue
                           name, kind, address, offset, size, flags = m.groups()
                           start, length = int(offset,16),int(size,16)
                           content = data[start:start+length] if kind != 'NOBITS' else b''
+                          offsets[name]=(start,start+length)
                           sections[name]=(kind,length,flags,hashlib.sha256(content).hexdigest())
                       assert '.text' in sections
                       print(source,'file size',len(data),'build ID',re.findall(r'Build ID: (\w+)',subprocess.check_output(['readelf','-n',f.name],text=True)))
                       symbols = subprocess.check_output(['readelf','-W','--dyn-syms',f.name],text=True)
                       names = sorted(re.sub(r'\s+\(\d+\)$','',line).split(None,7)[-1] for line in symbols.splitlines() if re.match(r'^\s*\d+:',line))
                       values.append((sections,names))
+                      ranges.append((data,offsets))
               left, right = (x[0] for x in values)
               print('Dynamic symbol names identical:',values[0][1] == values[1][1])
               print('Only reference sections:',sorted(left.keys()-right.keys()))
               print('Only candidate sections:',sorted(right.keys()-left.keys()))
               for k in sorted(left.keys() & right.keys()):
                   if left[k]!=right[k]: print('Different section',k,'sizes',left[k][1],right[k][1],'flags',left[k][2],right[k][2])
+              (old, old_map), (new, new_map) = ranges
+              assert len(old) == len(new), 'ELF lengths differ'
+              assert old_map == new_map, 'ELF section positions differ'
+              ids = []
+              for blob, where in ranges:
+                  a,b = where['.note.gnu.build-id']
+                  # ELF note header (namesz, descsz, type) + padded owner 'GNU\0'.
+                  n = int.from_bytes(blob[a+4:a+8], 'little')
+                  assert blob[a+12:a+16] == b'GNU\x00' and 0 < n <= b-a-16
+                  ids.append(blob[a+16:a+16+n])
+              allowed = []
+              for k in ['.note.gnu.build-id','.rodata']:
+                  if k not in old_map: continue
+                  a,b = old_map[k]
+                  first = old[a:b]
+                  second = new[a:b]
+                  for off in range(b-a):
+                      if first[off:off+len(ids[0])] == ids[0] and second[off:off+len(ids[1])] == ids[1]:
+                          allowed.append((a+off,a+off+len(ids[0]),k))
+              diff = [i for i,(a,b) in enumerate(zip(old,new)) if a!=b]
+              extra = [i for i in diff if not any(a<=i<b for a,b,_ in allowed)]
+              print('Whole ELF: differing bytes',len(diff),'matched build ID ranges',allowed,'non-build-ID differing bytes',len(extra))
+              if extra:
+                  print('First non-build-ID offsets:',extra[:32])
+                  print('Containing sections:', sorted({k for k,(a,b) in old_map.items() if any(a<=i<b for i in extra)}))
+                  print('First non-build-ID byte pairs:',[(i,old[i],new[i]) for i in extra[:16]])
+                  print('Non-build-ID evidence requires further review')
           PY
       - uses: actions/upload-artifact@v4
         with:
