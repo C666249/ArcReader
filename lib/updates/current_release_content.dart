@@ -13,17 +13,13 @@ const releaseProjectNotice =
 const releaseRightsNotice =
     '小说、封面和插图归各自权利人所有。请仅使用有权访问的内容，遵守来源网站规则，不得绕过访问限制、破解 DRM，或未经许可传播、出售内容。';
 const releaseReadingNotice = '**在线内容以轻小说文库开放状态为准，不提供因版权限制而停止开放的在线书籍阅读。**';
-const releaseMaintenanceNotice = '项目以稳定维护为主，后续非必要不再发版。';
-const _interruption = '修复听书被通知等短暂打断后，可能无法恢复播放的问题。';
-const _cache = '修复本地书籍在线听书时，临时缓存被清理后可能出现“缓存失败”的问题。';
-const _retry = '优化在线语音的断线重试；加载失败时保留当前段落，避免跳过正文。';
-const _resources = '修复连续听书时音频资源累积的问题，改善长时间使用的内存占用与流畅度。';
-const _changes = [_interruption, _cache, _retry, _resources];
-const _androidInstall = '**Android**：直接覆盖更新，不要先卸载旧版。';
-const _iosInstall = '**iOS**：提供未签名包，主应用与小组件均需自行签名。';
-const _harmonyInstall = '**HarmonyOS**：提供未签名包，需自行签名后安装。';
-const _legacyInstall = '**iOS／HarmonyOS 0.5.0 用户**：请先手动更新一次。';
-const _backup = '升级、整理存储或同步前，请先备份重要书籍和阅读记录。';
+const releaseMaintenanceNotice = '本版本是 Arc Reader 独立工程的首个新签名版本。';
+const _migration = '独立保存原有 Flutter 工程源码，保留原有书架、阅读和书源功能。';
+const _downloads = '优化小说章节的十并发下载，并保留章节顺序和失败重试。';
+const _updates = '设置新增 Stable 版本更新入口；可用性取决于独立发布渠道。';
+const _changes = [_migration, _downloads, _updates];
+const _androidInstall = '**Android**：本版更换固定签名，不能直接覆盖旧签名的 2.2.17。先导出并核对重要数据，再决定是否迁移。后续同签名且版本号更高的 APK 可覆盖此版。';
+const _backup = '安装、升级、整理存储或同步前，请先备份重要书籍和阅读记录。';
 const publicReleaseNotes =
     '''
 ### 免费使用，请勿付费
@@ -42,10 +38,9 @@ $releaseReadingNotice
 
 ### 本次更新
 
-- $_interruption
-- $_cache
-- $_retry
-- $_resources
+- $_migration
+- $_downloads
+- $_updates
 
 ### 后续维护
 
@@ -54,9 +49,6 @@ $releaseMaintenanceNotice
 ### 安装说明
 
 - $_androidInstall
-- $_iosInstall
-- $_harmonyInstall
-- $_legacyInstall
 
 $_backup
 ''';
@@ -82,9 +74,6 @@ const currentReleaseSections = [
     ..._changes,
     releaseMaintenanceNotice,
     _androidInstall,
-    _iosInstall,
-    _harmonyInstall,
-    _legacyInstall,
     _backup,
   ]),
 ];
