@@ -82,11 +82,13 @@ void main() {
       }
       await response.close();
     });
-    final source = GithubUpdateSource(clientFactory: () => HttpClient(
-      context: clientContext,
-    )..findProxy = (_) => 'DIRECT'
-     ..connectionFactory = (_, __, ___) =>
-        Socket.startConnect(InternetAddress.loopbackIPv4, server.port));
+    final source = GithubUpdateSource(clientFactory: () {
+      final client = HttpClient(context: clientContext);
+      client.findProxy = (_) => 'DIRECT';
+      client.connectionFactory = (url, proxyHost, proxyPort) =>
+          Socket.startConnect(InternetAddress.loopbackIPv4, server.port);
+      return client;
+    });
     final update = (await source.latest())!;
     expect(update.isNewerThan(const InstalledApp(
       version: '2.2.18', build: 29, abis: ['arm64-v8a'])), isTrue);
