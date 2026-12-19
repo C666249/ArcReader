@@ -109,6 +109,9 @@ Future<void> main() async {
       repository: repository,
       listening: listening,
       network: network,
+      updates: !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+          ? AppUpdates(preferences: await SharedPreferences.getInstance())
+          : null,
     ),
   );
   if (listening != null) {
