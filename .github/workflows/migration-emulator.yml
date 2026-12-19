@@ -32,6 +32,7 @@ jobs:
           ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
         run: |
           set -euo pipefail
+          flutter pub get
           flutter pub get --enforce-lockfile
           flutter build apk --release --target-platform android-x64
           tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
