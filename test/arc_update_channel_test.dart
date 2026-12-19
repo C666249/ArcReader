@@ -5,8 +5,8 @@ void main() {
   const repo = 'C666249/ArcReader';
   Map<String, dynamic> release({String tag = 'v2.2.19+30',
       String name = 'ArcReader-V2.2.19-Stable-arm64.apk',
-      bool prerelease = false, bool digest = true}) => {
-    'tag_name': tag, 'draft': false, 'prerelease': prerelease,
+      bool prerelease = false, bool digest = true, String? body}) => {
+    'tag_name': tag, 'draft': false, 'prerelease': prerelease, if (body != null) 'body': body,
     'assets': [{
       'name': name, 'size': 1234,
       'browser_download_url': 'https://github.com/$repo/releases/download/$tag/$name',
@@ -23,6 +23,8 @@ void main() {
     expect(AppRelease.fromGithub(release(prerelease: true), repo), isNull);
     expect(AppRelease.fromGithub(release(digest: false), repo), isNull);
     expect(AppRelease.fromGithub(release(tag: 'v2.2.19'), repo), isNull);
+    expect(AppRelease.fromGithub(release(tag: 'v2.2.19', body: 'ArcReader-VersionCode: 30\r\n'), repo)?.version.build, 30);
+    expect(AppRelease.fromGithub(release(tag: 'v2.2.19', body: 'ArcReader-VersionCode: 30\nArcReader-VersionCode: 31'), repo), isNull);
     expect(AppRelease.fromGithub(release(name: 'ArcReader-unsigned.apk'), repo), isNull);
   });
 }
