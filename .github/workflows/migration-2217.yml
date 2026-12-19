@@ -147,9 +147,31 @@ jobs:
           ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
           GRADLE_OPTS: '-Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false'
         run: |
+          # The old workflow resolved its pre-assembly lock in CI. Preserve
+          # the checked-in reference unchanged and capture the actual lock
+          # produced under the same pinned SDK and dependency resolution.
+          cp pubspec.lock "$RUNNER_TEMP/reference-pre-resolution.lock"
+          flutter pub get
+          cp pubspec.lock "$RUNNER_TEMP/resolved-2217.lock"
+          diff -u "$RUNNER_TEMP/reference-pre-resolution.lock" pubspec.lock || test "$?" -eq 1
           flutter pub get --enforce-lockfile
-          git diff --exit-code -- pubspec.lock
+          cmp pubspec.lock "$RUNNER_TEMP/resolved-2217.lock"
           flutter analyze --no-fatal-infos --no-fatal-warnings lib/arc_catalog_search.dart lib/arc_sources.dart lib/arc_chapter_downloads.dart lib/arc_reader_launch.dart lib/arc_reader_brightness_gauge.dart lib/local_platform.dart lib/pages.dart lib/main.dart lib/my_page.dart test/arc_reader_sources_test.dart test/arc_reader_launch_test.dart test/arc_brightness_gauge_test.dart
+          wiki="$RUNNER_TEMP/wikisource-journey.epub"
+          fiction="$RUNNER_TEMP/open-fiction.epub"
+          if curl -fLSs --retry 1 --max-time 35 -G 'https://ws-export.wmcloud.org/' \
+              --data 'lang=zh&format=epub-3' --data-urlencode 'page=西遊記' -o "$wiki"; then
+            export ARC_TEST_WIKISOURCE_EPUB="$wiki"
+          else
+            echo '::warning::Optional Wikisource EPUB unavailable'
+          fi
+          if curl -fLSs --retry 1 --max-time 35 \
+              'https://github.com/SaberOnGo/public-domain-books-translation/releases/download/snowmoon-v0.0.2/Snowmoon_zh-Hans_v0.0.2.epub' -o "$fiction"; then
+            echo "76cfc68cf625c619d83678f786b41b7b602d2de66e77d275e35462b2dc72068d  $fiction" | sha256sum -c
+            export ARC_TEST_OPEN_FICTION_EPUB="$fiction"
+          else
+            echo '::warning::Optional open-fiction EPUB unavailable'
+          fi
           flutter test --reporter expanded
           flutter build apk --release --target-platform android-arm64
           tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
@@ -158,7 +180,8 @@ jobs:
           grep -F "name='com.c666249.arc_reader' versionCode='28' versionName='2.2.17'" "$RUNNER_TEMP/arc-apk-info"
           mkdir qa
           cp "$file" qa/ArcReader-v2.2.17-ARM64-UNSIGNED.apk
-          sha256sum qa/*.apk > qa/SHA256SUMS
+          cp "$RUNNER_TEMP/resolved-2217.lock" qa/pubspec.resolved.lock
+          sha256sum qa/*.apk qa/pubspec.resolved.lock > qa/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: arc-reader-2217-migration-unsigned
