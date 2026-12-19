@@ -719,6 +719,7 @@ class _UpdateTransferAction extends StatelessWidget {
                           ? '安装包 ${service.downloadedInfo!.version} · 构建 ${service.downloadedInfo!.build}'
                           : working
                           ? '${(service.bytes / 1048576).toStringAsFixed(1)} / ${(service.asset!.size / 1048576).toStringAsFixed(1)} MiB'
+                              '${service.bytesPerSecond > 0 ? " · ${(service.bytesPerSecond / 1048576).toStringAsFixed(2)} MiB/s" : ""}'
                           : '${(service.asset!.size / 1048576).toStringAsFixed(1)} MiB',
                       key: downloaded
                           ? const ValueKey('downloaded-app-version')
