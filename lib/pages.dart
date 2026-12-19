@@ -13,6 +13,7 @@ import 'app_window_insets.dart';
 import 'app_search_field.dart';
 import 'arc_catalog_search.dart';
 import 'arc_chapter_downloads.dart';
+import 'updates/update_page.dart';
 import 'arc_download_import_page.dart';
 import 'arc_online_repository.dart';
 import 'arc_sources.dart' show ArcRuleBook;
@@ -3095,6 +3096,21 @@ class SettingsPage extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 14),
+          if (AppUpdatesScope.maybeOf(context) case final updates?) ...[
+            FeatureEntry(
+              key: const ValueKey('settings-app-update'),
+              title: '版本更新',
+              subtitle: 'Arc Reader · Stable',
+              icon: CupertinoIcons.cloud_download,
+              onTap: () => pushNovelPage<void>(
+                context,
+                AppUpdatePage(updates: updates),
+                reduceMotion: state.reduceMotion,
+                slot: ('settings', 'app-update'),
+              ),
+            ),
+            const SizedBox(height: 14),
+          ],
           _sectionEntry(
             context,
             id: 'data',
