@@ -1,3 +1,7 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wenku8_flutter/updates/app_updates.dart';
 
@@ -27,4 +31,80 @@ void main() {
     expect(AppRelease.fromGithub(release(tag: 'v2.2.19', body: 'ArcReader-VersionCode: 30\nArcReader-VersionCode: 31'), repo), isNull);
     expect(AppRelease.fromGithub(release(name: 'ArcReader-unsigned.apk'), repo), isNull);
   });
+  test('real HTTPS release lookup, redirect, download and digest check', () async {
+    final tmp = await Directory.systemTemp.createTemp('arc-update-https-');
+    addTearDown(() => tmp.delete(recursive: true));
+    final cert = '${tmp.path}/cert.pem';
+    final key = '${tmp.path}/key.pem';
+    final generate = await Process.run('openssl', [
+      'req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=api.github.com',
+      '-addext', 'subjectAltName=DNS:api.github.com,DNS:github.com,DNS:release-assets.githubusercontent.com',
+      '-out', cert, '-keyout', key,
+    ]);
+    expect(generate.exitCode, 0, reason: 'Create ephemeral local TLS fixture');
+    final serverContext = SecurityContext()
+      ..useCertificateChain(cert)
+      ..usePrivateKey(key);
+    final clientContext = SecurityContext()..setTrustedCertificates(cert);
+    final server = await HttpServer.bindSecure(
+      InternetAddress.loopbackIPv4, 0, serverContext,
+    );
+    addTearDown(() => server.close(force: true));
+    final payload = List.generate(200000, (i) => i % 251);
+    final metadata = release(tag: 'v2.2.19', body: 'ArcReader-VersionCode: 30');
+    final asset = (metadata['assets'] as List).single as Map;
+    asset['id'] = 30;
+    asset['size'] = payload.length;
+    asset['digest'] = 'sha256:${sha256.convert(payload)}';
+    final observed = <String>[];
+    var tamper = false;
+    server.listen((request) async {
+      final path = request.uri.path;
+      observed.add(path);
+      final response = request.response;
+      if (path == '/repos/$repo/releases/latest' ||
+          path == '/repos/$repo/releases/tags/v2.2.19') {
+        response.headers.contentType = ContentType.json;
+        response.write(jsonEncode(metadata));
+      } else if (path.startsWith('/$repo/releases/download/v2.2.19/')) {
+        response.statusCode = 302;
+        response.headers.set(HttpHeaders.locationHeader,
+          'https://release-assets.githubusercontent.com/fixture.apk');
+      } else if (path == '/fixture.apk') {
+        response.contentLength = payload.length;
+        response.add(payload.sublist(0, 65536));
+        await response.flush();
+        response.add(tamper ? List.filled(payload.length - 65536, 0)
+                            : payload.sublist(65536));
+      } else {
+        response.statusCode = 404;
+      }
+      await response.close();
+    });
+    final source = GithubUpdateSource(clientFactory: () => HttpClient(
+      context: clientContext,
+    )..findProxy = (_) => 'DIRECT'
+     ..connectionFactory = (_, __, ___) =>
+        Socket.startConnect(InternetAddress.loopbackIPv4, server.port));
+    final update = (await source.latest())!;
+    expect(update.isNewerThan(const InstalledApp(
+      version: '2.2.18', build: 29, abis: ['arm64-v8a'])), isTrue);
+    final selected = update.assetFor(['arm64-v8a'])!;
+    final file = File('${tmp.path}/download.apk');
+    final progress = <int>[];
+    await source.download(selected, file, UpdateDownload(), progress.add);
+    expect(await file.readAsBytes(), payload);
+    expect(progress.last, payload.length);
+    expect(observed, [
+      '/repos/$repo/releases/latest', '/repos/$repo/releases/tags/v2.2.19',
+      selected.url.path, '/fixture.apk',
+    ]);
+    tamper = true;
+    await expectLater(
+      source.download(selected, file, UpdateDownload(), (_) {}),
+      throwsFormatException,
+    );
+  });
+
 }
