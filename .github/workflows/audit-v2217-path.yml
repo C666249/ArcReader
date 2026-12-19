@@ -1,4 +1,4 @@
-name: Arc Reader Flutter snapshot path control
+name: Arc Reader Flutter snapshot repeatability control
 on:
   workflow_dispatch:
   push:
@@ -9,7 +9,7 @@ permissions:
 jobs:
   path-control:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,6 +48,10 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/path-control.apk"
+          rm -rf build .dart_tool
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/path-control-repeat.apk"
       - name: Compare the Dart AOT snapshot across builds
         run: |
           set -euo pipefail
@@ -56,14 +60,16 @@ jobs:
           python3 - <<'PY'
           import hashlib, os
           from zipfile import ZipFile
-          files = ['reference.apk','validated/ArcReader-v2.2.17-ARM64-UNSIGNED.apk', os.environ['RUNNER_TEMP']+'/path-control.apk']
+          files = ['reference.apk','validated/ArcReader-v2.2.17-ARM64-UNSIGNED.apk', os.environ['RUNNER_TEMP']+'/path-control.apk',os.environ['RUNNER_TEMP']+'/path-control-repeat.apk']
           data=[]
           for path in files:
               with ZipFile(path) as z:
                   a=z.read('lib/arm64-v8a/libapp.so')
               print(path, len(a), hashlib.sha256(a).hexdigest())
               data.append(a)
-          old, previous, result = data
+          old, previous, result, repeat = data
+          print('Same source path, lock, SDK, named runner and two fresh builds byte-identical:', result == repeat)
+          print('Same-run AOT differing positions:',sum(a != b for a,b in zip(result,repeat)))
           print('Historical APK Dart binary equals rebuild at historical path:',old==result)
           print('Ordinary independent build Dart binary equals historical-path build:',previous==result)
           print('Original differing positions:',sum(a != b for a,b in zip(old,previous)))
