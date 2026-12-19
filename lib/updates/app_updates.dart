@@ -850,6 +850,7 @@ class AppUpdates extends ChangeNotifier {
       installing = false,
       needsPermission = false;
   int bytes = 0;
+  double bytesPerSecond = 0;
   bool _disposed = false;
   UpdateDownload? _download;
   Future<InstalledApp>? _loadingInfo;
@@ -988,6 +989,7 @@ class AppUpdates extends ChangeNotifier {
     needsPermission = false;
     error = null;
     bytes = 0;
+    bytesPerSecond = 0;
     _notify();
     Directory? attempt;
     var retained = false;
@@ -1002,7 +1004,21 @@ class AppUpdates extends ChangeNotifier {
       attempt = await root.createTemp('package-');
       final part = File('${attempt.path}/pending.apk.part');
       final notificationClock = Stopwatch()..start();
+      final sampleClock = Stopwatch()..start();
+      var lastSampleBytes = 0;
       await source.download(selected, part, task, (count) {
+        if (count < bytes) {
+          // A server can reject Range after parts have started. The fallback
+          // starts at zero and must not inherit the earlier route's speed.
+          lastSampleBytes = count;
+          bytesPerSecond = 0;
+          sampleClock.reset();
+        } else if (sampleClock.elapsedMilliseconds >= 500) {
+          bytesPerSecond = (count - lastSampleBytes) * 1000 /
+              sampleClock.elapsedMilliseconds;
+          lastSampleBytes = count;
+          sampleClock.reset();
+        }
         bytes = count;
         if (notificationClock.elapsedMilliseconds >= 100 ||
             count == selected.size) {
@@ -1034,6 +1050,13 @@ class AppUpdates extends ChangeNotifier {
         error = switch (failure) {
           FormatException() => failure.message,
           PlatformException() => failure.message ?? '安装包无法验证，请重新下载',
+          FileSystemException() when {28, 112}.contains(failure.osError?.errorCode) =>
+            '设备存储空间不足，请清理空间后重试',
+          FileSystemException() => '无法写入安装包，请检查设备存储后重试',
+          TimeoutException() => '连接超时，请检查网络后重试',
+          TlsException() => '更新服务证书验证失败，未继续下载',
+          SocketException() => '网络连接中断，请恢复网络后重试',
+          UpdateServiceUnavailable() => failure.message,
           _ => '下载失败，请检查网络后重试',
         };
       }
