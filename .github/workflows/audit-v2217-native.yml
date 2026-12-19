@@ -1,0 +1,64 @@
+name: Audit 2.2.17 native binary differences
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/audit-v2217-native.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arc-reader-2217-migration-unsigned
+          path: arc-api
+          run-id: 50504547542
+          github-token: ${{ github.token }}
+      - name: Analyze the four changed ELF files without modifying either APK
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 --max-time 90 'https://github.com/C666249/FMV/releases/download/arc-reader-v2.2.17-staging-45131012975/ArcReader-Native-v2.2.17-ARM64-UNSIGNED.apk' -o reference.apk
+          echo 'e3e889d642ede80f2ae5a23efd60b49790ed418ee06903e751a5132f3897d4d8  reference.apk' | sha256sum -c
+          mkdir evidence
+          python3 - <<'PY' | tee evidence/elf-comparison.txt
+          import hashlib, re, subprocess, tempfile
+          from pathlib import Path
+          from zipfile import ZipFile
+          r = ZipFile('reference.apk')
+          c = ZipFile('arc-api/ArcReader-v2.2.17-ARM64-UNSIGNED.apk')
+          for lib in ['libapp.so','libdartjni.so','libmobi.so','libwenku_mobi.so']:
+              print('\n'+lib)
+              values = []
+              for source, z in [('reference', r),('candidate', c)]:
+                  data = z.read('lib/arm64-v8a/'+lib)
+                  with tempfile.NamedTemporaryFile(suffix='.so') as f:
+                      f.write(data); f.flush()
+                      info = subprocess.check_output(['readelf','-W','-S',f.name],text=True)
+                      sections = {}
+                      for line in info.splitlines():
+                          m = re.match(r'^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+(\w+)\s+(\w+)\s+(\w+)\s+[0-9a-f]+\s+([A-Z]*)\s',line)
+                          if not m: continue
+                          name, kind, address, offset, size, flags = m.groups()
+                          start, length = int(offset,16),int(size,16)
+                          content = data[start:start+length] if kind != 'NOBITS' else b''
+                          sections[name]=(kind,length,flags,hashlib.sha256(content).hexdigest())
+                      assert '.text' in sections
+                      print(source,'file size',len(data),'build ID',re.findall(r'Build ID: (\w+)',subprocess.check_output(['readelf','-n',f.name],text=True)))
+                      symbols = subprocess.check_output(['readelf','-W','--dyn-syms',f.name],text=True)
+                      names = sorted(re.sub(r'\s+\(\d+\)$','',line).split(None,7)[-1] for line in symbols.splitlines() if re.match(r'^\s*\d+:',line))
+                      values.append((sections,names))
+              left, right = (x[0] for x in values)
+              print('Dynamic symbol names identical:',values[0][1] == values[1][1])
+              print('Only reference sections:',sorted(left.keys()-right.keys()))
+              print('Only candidate sections:',sorted(right.keys()-left.keys()))
+              for k in sorted(left.keys() & right.keys()):
+                  if left[k]!=right[k]: print('Different section',k,'sizes',left[k][1],right[k][1],'flags',left[k][2],right[k][2])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-2217-elf-section-evidence
+          path: evidence/
+          retention-days: 7
