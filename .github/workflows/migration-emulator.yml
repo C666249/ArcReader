@@ -1,0 +1,86 @@
+name: Arc Reader 2.2.17 Android emulator
+on:
+  workflow_run:
+    workflows: ['Arc Reader 2.2.17 migration gate']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: arc-reader-v2217-emulator
+jobs:
+  smoke:
+    if: github.repository == 'C666249/ArcReader' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    timeout-minutes: 65
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: migration/v2.2.17
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          channel: stable
+      - name: Create emulator-only candidate and verify package/version
+        env:
+          ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --target-platform android-x64
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          key="$RUNNER_TEMP/emulator-only.jks"
+          keytool -genkeypair -noprompt -keystore "$key" -storepass arc-emulator-only -keypass arc-emulator-only -alias emulator -keyalg RSA -keysize 2048 -validity 7 -dname 'CN=Disposable Emulator Only'
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/source-commit.txt
+          "$tools/zipalign" -f -p 4 build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-pass pass:arc-emulator-only --out "$RUNNER_TEMP/emulator.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/emulator.apk" > evidence/emulator-test-cert.txt
+          "$tools/aapt" dump badging "$RUNNER_TEMP/emulator.apk" > evidence/apk-badging.txt
+          grep -F "name='com.c666249.arc_reader' versionCode='28' versionName='2.2.17'" evidence/apk-badging.txt
+          grep -F "'x86_64'" evidence/apk-badging.txt
+      - name: Enable GitHub runner KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: false
+          script: |
+            set -eu
+            set -o pipefail
+            adb logcat -c
+            adb install "$RUNNER_TEMP/emulator.apk"
+            adb shell am start -W -n com.c666249.arc_reader/org.mewx.wenku8_flutter.MainActivity | tee evidence/launch.txt
+            grep -F 'Status: ok' evidence/launch.txt
+            sleep 5
+            adb shell pidof com.c666249.arc_reader
+            adb shell dumpsys activity activities > evidence/activity-first.txt
+            grep -E 'topResumedActivity.*com.c666249.arc_reader|mResumedActivity.*com.c666249.arc_reader' evidence/activity-first.txt
+            adb exec-out screencap -p > evidence/cold-start.png
+            adb shell am force-stop com.c666249.arc_reader
+            adb shell am start -W -n com.c666249.arc_reader/org.mewx.wenku8_flutter.MainActivity
+            sleep 3
+            adb shell pidof com.c666249.arc_reader
+            adb logcat -d -s AndroidRuntime flutter > evidence/runtime-log.txt
+            ! grep -E 'FATAL EXCEPTION|Unhandled Exception' evidence/runtime-log.txt
+            adb shell dumpsys package com.c666249.arc_reader > evidence/installed-package.txt
+            grep -F 'versionCode=28' evidence/installed-package.txt
+            grep -F 'versionName=2.2.17' evidence/installed-package.txt
+      - name: Private emulator evidence (not a Stable signature or update test)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arc-2217-emulator-smoke-evidence
+          path: evidence/
+          retention-days: 7
