@@ -31,19 +31,22 @@ jobs:
         with:
           flutter-version: '3.41.5'
           channel: stable
-      - name: Build x86_64 release-mode candidate with disposable emulator signature
+      - name: Build x86_64 debug candidate with runner-only API 26 floor
         env:
-          ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
           GRADLE_OPTS: '-Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false'
         run: |
           set -euo pipefail
           flutter pub get
           flutter pub get --enforce-lockfile
-          flutter build apk --release --target-platform android-x64
+          # POI debug desugaring needs API 26. The emulator is API 35.
+          # This is a disposable test build; don't commit or ship this overlay.
+          grep -nF 'minSdk = flutter.minSdkVersion' android/app/build.gradle.kts
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 26/' android/app/build.gradle.kts
+          flutter build apk --debug --target-platform android-x64
+          cp build/app/outputs/flutter-apk/app-debug.apk "$RUNNER_TEMP/emulator.apk"
+          git restore android/app/build.gradle.kts
+          git diff --exit-code -- android/app/build.gradle.kts
           tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/emulator-only.jks" -storepass arc-emulator-only -keypass arc-emulator-only -alias emulator -keyalg RSA -keysize 2048 -validity 7 -dname 'CN=Disposable Emulator Only'
-          "$tools/zipalign" -f -p 4 build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/aligned.apk"
-          "$tools/apksigner" sign --ks "$RUNNER_TEMP/emulator-only.jks" --ks-pass pass:arc-emulator-only --out "$RUNNER_TEMP/emulator.apk" "$RUNNER_TEMP/aligned.apk"
           mkdir -p evidence
           git rev-parse HEAD > evidence/source-commit.txt
           "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/emulator.apk" > evidence/emulator-test-cert.txt
