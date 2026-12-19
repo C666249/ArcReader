@@ -51,7 +51,7 @@ void main() {
       InternetAddress.loopbackIPv4, 0, serverContext,
     );
     addTearDown(() => server.close(force: true));
-    final payload = List.generate(200000, (i) => i % 251);
+    var payload = List.generate(200000, (i) => i % 251);
     final metadata = release(tag: 'v2.2.19', body: 'ArcReader-VersionCode: 30');
     final asset = (metadata['assets'] as List).single as Map;
     asset['id'] = 30;
@@ -59,6 +59,11 @@ void main() {
     asset['digest'] = 'sha256:${sha256.convert(payload)}';
     final observed = <String>[];
     var tamper = false;
+    var ranges = false;
+    var rejectRanges = false;
+    final served = <String>[];
+    var activeRanges = 0;
+    var peakRanges = 0;
     server.listen((request) async {
       final path = request.uri.path;
       observed.add(path);
@@ -72,6 +77,32 @@ void main() {
         response.headers.set(HttpHeaders.locationHeader,
           'https://release-assets.githubusercontent.com/fixture.apk');
       } else if (path == '/fixture.apk') {
+        if (ranges) {
+          response.headers.set('accept-ranges', 'bytes');
+          response.headers.set(HttpHeaders.etagHeader, '"arc-fixture-30"');
+        }
+        final range = request.headers.value(HttpHeaders.rangeHeader);
+        if (request.method == 'HEAD') {
+          response.contentLength = payload.length;
+          await response.close();
+          return;
+        }
+        if (ranges && range != null && !rejectRanges) {
+          served.add(range);
+          expect(request.headers.value('if-match'), '"arc-fixture-30"');
+          final pair = range.substring(6).split('-').map(int.parse).toList();
+          response.statusCode = 206;
+          response.headers.set('content-range',
+            'bytes ${pair[0]}-${pair[1]}/${payload.length}');
+          response.contentLength = pair[1] - pair[0] + 1;
+          activeRanges++;
+          if (activeRanges > peakRanges) peakRanges = activeRanges;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          response.add(payload.sublist(pair[0], pair[1] + 1));
+          await response.close();
+          activeRanges--;
+          return;
+        }
         response.contentLength = payload.length;
         response.add(payload.sublist(0, 65536));
         await response.flush();
@@ -108,6 +139,21 @@ void main() {
       source.download(selected, file, UpdateDownload(), (_) {}),
       throwsFormatException,
     );
+    tamper = false;
+    ranges = true;
+    payload = List.generate(4 * 1024 * 1024 + 13, (i) => i % 251);
+    asset['size'] = payload.length;
+    asset['digest'] = 'sha256:${sha256.convert(payload)}';
+    final large = (await source.latest())!.assetFor(['arm64-v8a'])!;
+    progress.clear();
+    await source.download(large, file, UpdateDownload(), progress.add);
+    expect(sha256.convert(await file.readAsBytes()).toString(), large.digest);
+    expect(served.toSet().length, 4);
+    expect(peakRanges, greaterThan(1));
+    expect(progress.last, payload.length);
+    rejectRanges = true;
+    await source.download(large, file, UpdateDownload(), (_) {});
+    expect(sha256.convert(await file.readAsBytes()).toString(), large.digest);
   });
 
 }
