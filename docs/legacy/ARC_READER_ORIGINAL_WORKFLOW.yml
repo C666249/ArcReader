@@ -1,0 +1,188 @@
+name: Arc Reader Native v2.2.17 ARM64
+on:
+  push:
+    branches: [arc-reader-native]
+    paths:
+      - arc-reader-native/**
+      - .github/workflows/arc-reader-native.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mikufoxxx/Wenku8_Flutter
+          ref: 24a31d15093fbdab2131872fcfbd97d1801da98d
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: yingxue6688/Wenku8_Flutter_Next
+          ref: 50deba87938a188e5616c81e81be6a1db1b27d21
+          path: donor-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Myfel1ne/Wenku8_Flutter
+          ref: 1f54fa09f6aba16f810d47e77caa76235d519e0d
+          path: donor-artwork
+          persist-credentials: false
+      - name: Reconstruct official v0.5.6 source and apply Arc Reader changes
+        run: |
+          python3 arc-reader-native/hydrate_v056.py upstream donor-source donor-artwork
+          git -C upstream apply ../arc-reader-native/source.patch
+      - name: Install FMV liquid-brightness overlay and widget test
+        run: |
+          cp arc-reader-native/extensions/lib/arc_reader_brightness_gauge.dart upstream/lib/
+          cp arc-reader-native/extensions/test/arc_brightness_gauge_test.dart upstream/test/
+      - name: Bundle the supplied Legado book source catalog
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          parts = sorted(Path("arc-reader-native/bundled").glob("part-*.json"))
+          assert len(parts) == 12, f"Expected 12 sanitized source files, got {len(parts)}"
+          sources = []
+          for path in parts:
+              content = json.loads(path.read_text(encoding="utf-8"))
+              assert isinstance(content, list) and len(content) == 220, path
+              sources.extend(content)
+          assert len(sources) == 2640
+          asset = Path("upstream/assets/arc_legado_bundle.json")
+          asset.parent.mkdir(exist_ok=True, parents=True)
+          asset.write_text(json.dumps(sources, ensure_ascii=False, separators=(',', ':')), encoding="utf-8")
+          spec = Path("upstream/pubspec.yaml")
+          content = spec.read_text(encoding="utf-8")
+          needle = "  assets:\n"
+          assert needle in content
+          spec.write_text(content.replace(needle, needle + "    - assets/arc_legado_bundle.json\n", 1), encoding="utf-8")
+          print(f"Bundled {len(sources)} sanitized Legado entries into Flutter assets")
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          channel: stable
+          cache: true
+      - name: Configure release signing when available
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ARC_READER_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ARC_READER_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ARC_READER_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ARC_READER_KEY_ALIAS }}
+        run: |
+          umask 077
+          if [[ -z "$KEYSTORE_BASE64" || -z "$STORE_PASSWORD" ||
+                -z "$KEY_PASSWORD" || -z "$KEY_ALIAS" ]]; then
+            echo 'ORG_GRADLE_PROJECT_arcReaderUnsignedStaging=true' >> "$GITHUB_ENV"
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/arc-reader.jks"
+          {
+            printf 'storeFile=%s\n' "$RUNNER_TEMP/arc-reader.jks"
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+          } > upstream/android/key.properties
+      - name: Dependencies and static checks
+        working-directory: upstream
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib/arc_catalog_search.dart lib/arc_sources.dart lib/arc_chapter_downloads.dart lib/arc_reader_launch.dart lib/arc_reader_brightness_gauge.dart lib/local_platform.dart lib/pages.dart lib/main.dart lib/my_page.dart test/arc_reader_sources_test.dart test/arc_reader_launch_test.dart test/arc_brightness_gauge_test.dart
+      - name: Verify real EPUB files, local imports and offline reopening
+        working-directory: upstream
+        run: |
+          wiki="$RUNNER_TEMP/wikisource-journey.epub"
+          fiction="$RUNNER_TEMP/open-fiction.epub"
+          if curl -fLSs --retry 1 --max-time 35 -G 'https://ws-export.wmcloud.org/' \
+            --data 'lang=zh&format=epub-3' --data-urlencode 'page=西遊記' \
+            -o "$wiki"; then
+            export ARC_TEST_WIKISOURCE_EPUB="$wiki"
+          else
+            echo '::warning::Wikisource rejected the optional external test fixture request.'
+          fi
+          if curl -fLSs --retry 1 --max-time 35 \
+            'https://github.com/SaberOnGo/public-domain-books-translation/releases/download/snowmoon-v0.0.2/Snowmoon_zh-Hans_v0.0.2.epub' \
+            -o "$fiction"; then
+            echo "76cfc68cf625c619d83678f786b41b7b602d2de66e77d275e35462b2dc72068d  $fiction" | sha256sum -c
+            export ARC_TEST_OPEN_FICTION_EPUB="$fiction"
+          else
+            echo '::warning::The optional open-fiction test fixture is unreachable.'
+          fi
+          flutter test test/arc_reader_sources_test.dart test/arc_navigation_test.dart test/arc_reader_launch_test.dart test/arc_brightness_gauge_test.dart
+      - name: Build Android ARM64
+        working-directory: upstream
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false"
+        run: flutter build apk --release --target-platform android-arm64
+      - name: Check APK identity and fixed signing
+        run: |
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          apk=upstream/build/app/outputs/flutter-apk/app-release.apk
+          test -s "$apk"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-info"
+          grep -F "name='com.c666249.arc_reader' versionCode='28' versionName='2.2.17'" "$RUNNER_TEMP/apk-info"
+          mkdir -p dist
+          if [[ "${ORG_GRADLE_PROJECT_arcReaderUnsignedStaging:-}" == true ]]; then
+            cp "$apk" dist/ArcReader-Native-v2.2.17-ARM64-UNSIGNED.apk
+          else
+            "$tools/apksigner" verify --print-certs "$apk" |
+              grep -F 'c5ddd6b83445914d64fab4771d25c124f6a51c88fc5b6d3d7de7d45a231d82a9'
+            cp "$apk" dist/ArcReader-Native-v2.2.17-arm64.apk
+          fi
+      - name: Stage private unsigned APK via Release instead of Actions Artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # This repository's Actions Artifact quota is full. Release assets
+          # are held privately in the same private repository and do not
+          # consume the Actions Artifact quota.
+          tag="arc-reader-v2.2.17-staging-$GITHUB_RUN_ID"
+          file=$(find dist -maxdepth 1 -name '*.apk' -type f -print -quit)
+          test -n "$file" && test -s "$file"
+          name=$(basename "$file")
+          gh release create "$tag" --title "Arc Reader v2.2.17 (unsigned staging)" \
+            --notes "Private unsigned intermediate only. Sign with the existing Arc Reader certificate before Android installation."
+          gh release upload "$tag" "$file" --clobber
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
+            --jq ".assets[] | select(.name==\"$name\") | .id")
+          test -n "$id"
+          curl -sS --max-time 35 -D "$RUNNER_TEMP/release-headers" \
+            -o /dev/null \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id"
+          location=$(grep -i '^location:' "$RUNNER_TEMP/release-headers" \
+            | tail -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' || true)
+          test -n "$location"
+          case "$location" in
+            https://release-assets.githubusercontent.com/*) ;;
+            *) echo "::error::Private transfer URL host was unexpected"; exit 1 ;;
+          esac
+          # Verify the complete presigned asset is downloadable, not just
+          # that a URL was produced.
+          curl --fail --silent --show-error --location --retry 2 \
+            --max-time 180 "$location" -o "$RUNNER_TEMP/roundtrip.apk"
+          cmp "$file" "$RUNNER_TEMP/roundtrip.apk"
+          # Only a temporary, expiring transfer locator is stored. No
+          # signing material is ever uploaded to GitHub.
+          transfer="arc-reader-transfer/v2217-$GITHUB_RUN_ID.url"
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/$transfer" \
+            -f message="Save temporary private Arc Reader build link [skip ci]" \
+            -f branch="arc-reader-native" \
+            -f content="$(printf '%s' "$location" | base64 -w0)" >/dev/null
+          echo "Verified private Release staging and saved short-lived transfer locator: $transfer"
