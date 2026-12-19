@@ -109,7 +109,10 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
             val fingerprint = MessageDigest.getInstance("SHA-256")
                 .digest(certificate.encoded)
                 .joinToString("") { "%02x".format(it) }
-            check(fingerprint == "c5ddd6b83445914d64fab4771d25c124f6a51c88fc5b6d3d7de7d45a231d82a9") {
+            val pin = rootProject.file("release-cert.sha256")
+            check(pin.isFile) { "Permanent Arc Reader signing certificate is not configured" }
+            val expected = pin.readText().trim().lowercase()
+            check(Regex("[0-9a-f]{64}").matches(expected) && fingerprint == expected) {
                 "Release signing key differs from the Arc Reader upgrade certificate"
             }
         }
