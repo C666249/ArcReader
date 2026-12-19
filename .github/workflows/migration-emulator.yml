@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: arc-reader-v2217-emulator
 jobs:
@@ -84,4 +85,57 @@ jobs:
         with:
           name: arc-2217-emulator-smoke-evidence
           path: evidence/
+          retention-days: 7
+  compare-reference:
+    if: github.repository == 'C666249/ArcReader' && github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arc-reader-2217-migration-unsigned
+          path: migration-artifact
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Check packaged Flutter assets and Android identity against original release output
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 2 --max-time 90 'https://github.com/C666249/FMV/releases/download/arc-reader-v2.2.17-staging-45131012975/ArcReader-Native-v2.2.17-ARM64-UNSIGNED.apk' -o reference.apk
+          echo 'e3e889d642ede80f2ae5a23efd60b49790ed418ee06903e751a5132f3897d4d8  reference.apk' | sha256sum -c
+          candidate=migration-artifact/ArcReader-v2.2.17-ARM64-UNSIGNED.apk
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          mkdir comparison
+          for name in reference candidate; do
+            apk=reference.apk
+            if [[ "$name" == candidate ]]; then apk="$candidate"; fi
+            "$tools/aapt" dump badging "$apk" > "comparison/$name-badging.txt"
+            grep -F "name='com.c666249.arc_reader' versionCode='28' versionName='2.2.17'" "comparison/$name-badging.txt"
+          done
+          python3 - <<'PY' | tee comparison/zip-contents.txt
+          import hashlib
+          from zipfile import ZipFile
+          def inventory(path):
+              with ZipFile(path) as z:
+                  return {n: hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist() if not n.endswith('/')}
+          r = inventory('reference.apk')
+          c = inventory('migration-artifact/ArcReader-v2.2.17-ARM64-UNSIGNED.apk')
+          target = ('assets/flutter_assets/assets/', 'assets/flutter_assets/shaders/')
+          payload = lambda records: {k:v for k,v in records.items() if k.startswith(target)}
+          diff = sorted(k for k in r.keys() & c.keys() if r[k] != c[k])
+          print('Reference entries', len(r), 'Candidate entries', len(c))
+          print('Absent in Candidate:', sorted(r.keys() - c.keys()))
+          print('Added in Candidate:', sorted(c.keys() - r.keys()))
+          print('Different uncompressed entries:', diff)
+          print('Same product payload asset count:', len(payload(r)))
+          core = ('AndroidManifest.xml','classes.dex','lib/arm64-v8a/libapp.so','lib/arm64-v8a/libflutter.so')
+          assert all(k in r and k in c for k in core)
+          assert payload(r) == payload(c), 'Packaged application assets differ'
+          for name in core:
+              print('Core entry',name,'identical' if r[name] == c[name] else 'different; investigate before promotion')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arc-2217-reference-apk-comparison
+          path: comparison/
           retention-days: 7
