@@ -5,20 +5,23 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+  push:
+    paths: ['.github/workflows/migration-emulator.yml']
 permissions:
   contents: read
   actions: read
 concurrency:
   group: arc-reader-v2217-emulator
+  cancel-in-progress: true
 jobs:
   smoke:
-    if: github.repository == 'C666249/ArcReader' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    if: github.repository == 'C666249/ArcReader' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event.workflow_run.conclusion == 'success')
     timeout-minutes: 65
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: migration/v2.2.17
+          ref: 6675c9dad8a1a9d223d8f656b436f89a611657b0
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -28,21 +31,16 @@ jobs:
         with:
           flutter-version: '3.41.5'
           channel: stable
-      - name: Create emulator-only candidate and verify package/version
-        env:
-          ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
+      - name: Build x86_64 debug candidate (emulator behavior only)
         run: |
           set -euo pipefail
           flutter pub get
           flutter pub get --enforce-lockfile
-          flutter build apk --release --target-platform android-x64
+          flutter build apk --debug --target-platform android-x64
+          cp build/app/outputs/flutter-apk/app-debug.apk "$RUNNER_TEMP/emulator.apk"
           tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          key="$RUNNER_TEMP/emulator-only.jks"
-          keytool -genkeypair -noprompt -keystore "$key" -storepass arc-emulator-only -keypass arc-emulator-only -alias emulator -keyalg RSA -keysize 2048 -validity 7 -dname 'CN=Disposable Emulator Only'
           mkdir -p evidence
           git rev-parse HEAD > evidence/source-commit.txt
-          "$tools/zipalign" -f -p 4 build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/aligned.apk"
-          "$tools/apksigner" sign --ks "$key" --ks-pass pass:arc-emulator-only --out "$RUNNER_TEMP/emulator.apk" "$RUNNER_TEMP/aligned.apk"
           "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/emulator.apk" > evidence/emulator-test-cert.txt
           "$tools/aapt" dump badging "$RUNNER_TEMP/emulator.apk" > evidence/apk-badging.txt
           grep -F "name='com.c666249.arc_reader' versionCode='28' versionName='2.2.17'" evidence/apk-badging.txt
