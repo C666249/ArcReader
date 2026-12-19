@@ -69,8 +69,9 @@ jobs:
           grep -F "'arm64-v8a'" verified/apk-badging.txt
           if [[ "$SIGN" == true ]]; then
             "$tools/apksigner" verify --verbose --print-certs "$apk" 2>&1 | tee verified/apk-certificates.txt
+            grep -Fx "Number of signers: 1" verified/apk-certificates.txt
             expected="$(tr -d '[:space:]' < android/release-cert.sha256)"
-            actual="$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$/\1/p' verified/apk-certificates.txt)"
+            actual="$(sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer:?) certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$/\2/p' verified/apk-certificates.txt)"
             if ! [[ "$expected" =~ ^[a-f0-9]{64}$ && "${actual,,}" == "$expected" ]]; then
               echo "::error::APK signer check failed (expected public SHA-256: $expected; observed signer digest: $actual)"
               exit 1
