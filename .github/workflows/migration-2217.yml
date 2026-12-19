@@ -1,0 +1,166 @@
+name: Arc Reader 2.2.17 migration gate
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/migration-2217.yml']
+permissions:
+  contents: read
+concurrency:
+  group: arc-reader-migration-2217
+jobs:
+  snapshot:
+    if: github.repository == 'C666249/ArcReader'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.snapshot.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: C666249/FMV
+          ref: f82081e64c48cc36178892cf950f2c0b2d01acfd
+          path: fmv
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mikufoxxx/Wenku8_Flutter
+          ref: 24a31d15093fbdab2131872fcfbd97d1801da98d
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: yingxue6688/Wenku8_Flutter_Next
+          ref: 50deba87938a188e5616c81e81be6a1db1b27d21
+          path: donor-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Myfel1ne/Wenku8_Flutter
+          ref: 1f54fa09f6aba16f810d47e77caa76235d519e0d
+          path: donor-artwork
+          persist-credentials: false
+      - name: Run the three original assembly steps only
+        run: |
+          ln -s fmv/arc-reader-native arc-reader-native
+          python3 - <<'PY'
+          import yaml, subprocess
+          from pathlib import Path
+          workflow = yaml.safe_load(Path('fmv/.github/workflows/arc-reader-native.yml').read_text())
+          steps = ['Reconstruct official v0.5.6 source and apply Arc Reader changes',
+                   'Install FMV liquid-brightness overlay and widget test',
+                   'Bundle the supplied Legado book source catalog']
+          for name in steps:
+              step, = [s for s in workflow['jobs']['build']['steps'] if s.get('name') == name]
+              subprocess.run(['bash','-eu','-o','pipefail','-c',step['run']], check=True)
+          PY
+      - name: Persist and compare exact source snapshot (pre-build)
+        id: snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          ref=refs/heads/migration/v2.2.17
+          stage="$RUNNER_TEMP/arc-snapshot"
+          mkdir "$stage"
+          rsync -a --exclude='/.git' "$root/upstream/" "$stage/"
+          mkdir -p "$stage/docs/legacy" "$stage/.github/workflows"
+          mv "$stage/.github/workflows" "$stage/docs/legacy/upstream-workflows"
+          cp "$root/fmv/arc-reader-native/README.md" "$stage/docs/legacy/ARC_READER_HISTORY.md"
+          cp "$root/fmv/.github/workflows/arc-reader-native.yml" "$stage/docs/legacy/ARC_READER_ORIGINAL_WORKFLOW.yml"
+          cp "$root/fmv/arc-reader-native/hydrate_v056.py" "$root/fmv/arc-reader-native/source.patch" "$stage/docs/legacy/"
+          for donor in donor-source donor-artwork; do
+            mkdir "$stage/docs/legacy/$donor"
+            cp "$root/$donor/LICENSE" "$root/$donor/NOTICE" "$stage/docs/legacy/$donor/"
+          done
+          export ARC_REF_TREE="$root/upstream" ARC_CANDIDATE_TREE="$stage"
+          python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          reference = Path(os.environ['ARC_REF_TREE'])
+          candidate = Path(os.environ['ARC_CANDIDATE_TREE'])
+          paths = [p.relative_to(reference) for p in reference.rglob('*') if p.is_file() and p.relative_to(reference).parts[0] != '.git']
+          lines = []
+          for path in sorted(paths):
+              old, dest = reference / path, candidate / path
+              if path.parts[:2] == ('.github','workflows'):
+                  dest = candidate / 'docs/legacy/upstream-workflows' / Path(*path.parts[2:])
+              assert old.is_file() and dest.is_file(), str(path)
+              digest = hashlib.sha256(old.read_bytes()).hexdigest()
+              assert digest == hashlib.sha256(dest.read_bytes()).hexdigest(), str(path)
+              assert old.stat().st_mode & 0o111 == dest.stat().st_mode & 0o111, str(path)
+              lines.append(f'{digest}  {path.as_posix()}')
+          (candidate / 'docs/legacy/REFERENCE_SHA256SUMS').write_text('\n'.join(lines) + '\n')
+          print(f'Verified {len(lines)} reference files, no byte or executable-mode differences.')
+          PY
+          grep -Fx 'version: 2.2.17+28' "$stage/pubspec.yaml"
+          grep -F 'applicationId = "com.c666249.arc_reader"' "$stage/android/app/build.gradle.kts"
+          test -z "$(find "$stage" -type f \( -iname '*.jks' -o -iname '*.keystore' -o -iname '*.p12' -o -iname '*.apk' -o -name '.env' -o -name 'key.properties' \) -print -quit)"
+          cat > "$stage/docs/MIGRATION_REPORT.md" <<'DOC'
+          # Arc Reader 2.2.17 migration candidate
+          
+          Immutable inputs: C666249/FMV f82081e64c48cc36178892cf950f2c0b2d01acfd; mikufoxxx/Wenku8_Flutter 24a31d15093fbdab2131872fcfbd97d1801da98d; yingxue6688/Wenku8_Flutter_Next 50deba87938a188e5616c81e81be6a1db1b27d21; Myfel1ne/Wenku8_Flutter 1f54fa09f6aba16f810d47e77caa76235d519e0d.
+          
+          The original assembly steps produced the source before any package install or build. The per-file SHA-256 reference is in legacy/REFERENCE_SHA256SUMS. Upstream workflows are preserved verbatim in legacy/upstream-workflows but are not active. The unchanged resulting Flutter tree keeps the original bundle, code, platform plugins, tests, build configurations, and notices. Normal builds must not hydrate this tree.
+          
+          Candidate only: build and runtime status are recorded in Actions, not inferred from the snapshot. Do not publish an APK or proceed to the new app version until the migration gate passes. Public distribution is pending verification of license terms and the book source catalog. Never commit signing materials or release transfer links.
+          DOC
+          cd "$stage"
+          git init -q
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -f -- .
+          git commit -qm 'Preserve assembled Arc Reader 2.2.17 source and reference hashes'
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          # Copy only checkout's local Git authorization to this otherwise separate repository.
+          auth="$(git -C "$root" config --local --get http.https://github.com/.extraheader)"
+          set +x
+          remote="$(git -c http.https://github.com/.extraheader="$auth" ls-remote origin "$ref" | cut -f1)"
+          if [[ -z "$remote" ]]; then
+            git -c http.https://github.com/.extraheader="$auth" push origin "HEAD:$ref"
+            remote="$(git rev-parse HEAD)"
+          else
+            git -c http.https://github.com/.extraheader="$auth" fetch --depth=1 origin "$ref"
+            git diff --exit-code FETCH_HEAD HEAD
+          fi
+          echo "commit=$remote" >> "$GITHUB_OUTPUT"
+  independent-build:
+    needs: snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.snapshot.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          channel: stable
+      - name: Check exact locked dependencies, analyze, test and build
+        env:
+          ORG_GRADLE_PROJECT_arcReaderUnsignedStaging: 'true'
+          GRADLE_OPTS: '-Dorg.gradle.vfs.watch=false -Dorg.gradle.daemon=false'
+        run: |
+          flutter pub get --enforce-lockfile
+          git diff --exit-code -- pubspec.lock
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib/arc_catalog_search.dart lib/arc_sources.dart lib/arc_chapter_downloads.dart lib/arc_reader_launch.dart lib/arc_reader_brightness_gauge.dart lib/local_platform.dart lib/pages.dart lib/main.dart lib/my_page.dart test/arc_reader_sources_test.dart test/arc_reader_launch_test.dart test/arc_brightness_gauge_test.dart
+          flutter test --reporter expanded
+          flutter build apk --release --target-platform android-arm64
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          file=build/app/outputs/flutter-apk/app-release.apk
+          "$tools/aapt" dump badging "$file" > "$RUNNER_TEMP/arc-apk-info"
+          grep -F "name='com.c666249.arc_reader' versionCode='28' versionName='2.2.17'" "$RUNNER_TEMP/arc-apk-info"
+          mkdir qa
+          cp "$file" qa/ArcReader-v2.2.17-ARM64-UNSIGNED.apk
+          sha256sum qa/*.apk > qa/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-reader-2217-migration-unsigned
+          path: qa/
+          retention-days: 7
