@@ -1,0 +1,133 @@
+name: Arc Reader permanent signer cover-install QA
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/arc-cover-install-2218.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'C666249/ArcReader' && github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '2.2.18'
+            build: 29
+          - version: '2.2.19'
+            build: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c25208b14dc4bac85370305c00e2dfbc1637f927
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.5'
+          channel: stable
+          cache: true
+      - run: flutter pub get && flutter pub get --enforce-lockfile
+      - name: Build and check a private emulator-only x86 release APK
+        env:
+          ARC_KEY_B64: ${{ secrets.ARC_READER_KEYSTORE_BASE64 }}
+          ARC_STORE_PASS: ${{ secrets.ARC_READER_STORE_PASSWORD }}
+          ARC_KEY_PASS: ${{ secrets.ARC_READER_KEY_PASSWORD }}
+          ARC_ALIAS: ${{ secrets.ARC_READER_KEY_ALIAS }}
+          ARC_VERSION: ${{ matrix.version }}
+          ARC_CODE: ${{ matrix.build }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/signer.p12"
+          trap 'rm -f -- "$key" android/key.properties' EXIT
+          [[ -n "$ARC_KEY_B64" && -n "$ARC_STORE_PASS" && -n "$ARC_KEY_PASS" && -n "$ARC_ALIAS" ]]
+          printf '%s' "$ARC_KEY_B64" | base64 --decode > "$key"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' "$key" "$ARC_STORE_PASS" "$ARC_KEY_PASS" "$ARC_ALIAS" > android/key.properties
+          unset ARC_KEY_B64 ARC_STORE_PASS ARC_KEY_PASS ARC_ALIAS
+          flutter build apk --release --target-platform android-x64 --build-name "$ARC_VERSION" --build-number "$ARC_CODE"
+          sdk="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          got="$("$sdk/apksigner" verify --print-certs "$apk" | awk -F': ' '/certificate SHA-256 digest:/ {print $2}')"
+          [[ "$got" == "$(cat android/release-cert.sha256)" ]]
+          "$sdk/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "name='com.c666249.arc_reader' versionCode='$ARC_CODE' versionName='$ARC_VERSION'" "$RUNNER_TEMP/badging"
+          grep -F "'x86_64'" "$RUNNER_TEMP/badging"
+          cp "$apk" "$RUNNER_TEMP/arc-emulator-$ARC_CODE.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-emulator-cover-${{ matrix.build }}
+          path: ${{ runner.temp }}/arc-emulator-${{ matrix.build }}.apk
+          retention-days: 1
+          if-no-files-found: error
+  android-cover:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: arc-emulator-cover-*
+          merge-multiple: true
+          path: apks
+      - name: Enable emulator KVM and write test
+        run: |
+          set -euo pipefail
+          df -Pk "$ANDROID_HOME" | awk 'NR == 2 {exit ($4 < 8000000)}'
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          mkdir -p evidence
+          cat > "$RUNNER_TEMP/cover.sh" <<'SH'
+          set -euo pipefail
+          p=com.c666249.arc_reader
+          trap 'adb logcat -d -s AndroidRuntime flutter > evidence/android-runtime.txt || true' EXIT
+          adb root | tee evidence/adb-root.txt
+          adb wait-for-device
+          test "$(adb shell id -u | tr -d '\r')" = 0
+          adb install apks/arc-emulator-29.apk | tee evidence/install-29.txt
+          adb shell dumpsys package "$p" > evidence/package-29.txt
+          grep -F 'versionCode=29' evidence/package-29.txt
+          adb shell monkey -p "$p" -c android.intent.category.LAUNCHER 1
+          for i in $(seq 1 30); do
+            adb shell dumpsys activity activities > evidence/activity-29.txt
+            if grep -E '(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity' evidence/activity-29.txt; then break; fi
+            sleep 1
+          done
+          grep -E '(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity' evidence/activity-29.txt
+          adb exec-out screencap -p > evidence/arc-29.png
+          adb shell am force-stop "$p"
+          marker="/data/user/0/$p/files/arc-upgrade-fixture.txt"
+          adb shell "mkdir -p /data/user/0/$p/files && printf arc-cover-test-29 > '$marker'"
+          adb exec-out cat "$marker" > evidence/marker-before.txt
+          adb install -r apks/arc-emulator-30.apk | tee evidence/replace-30.txt
+          adb shell dumpsys package "$p" > evidence/package-30.txt
+          grep -F 'versionCode=30' evidence/package-30.txt
+          adb exec-out cat "$marker" > evidence/marker-after.txt
+          cmp evidence/marker-before.txt evidence/marker-after.txt
+          adb shell monkey -p "$p" -c android.intent.category.LAUNCHER 1
+          for i in $(seq 1 30); do
+            adb shell dumpsys activity activities > evidence/activity-30.txt
+            if grep -E '(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity' evidence/activity-30.txt; then break; fi
+            sleep 1
+          done
+          grep -E '(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity' evidence/activity-30.txt
+          adb exec-out screencap -p > evidence/arc-30.png
+          SH
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: bash "$RUNNER_TEMP/cover.sh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arc-2218-cover-install-evidence
+          path: evidence/
+          retention-days: 7
