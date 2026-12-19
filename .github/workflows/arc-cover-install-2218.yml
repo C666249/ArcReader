@@ -93,9 +93,16 @@ jobs:
           set -euo pipefail
           p=com.c666249.arc_reader
           trap 'adb logcat -d -s AndroidRuntime flutter > evidence/android-runtime.txt || true' EXIT
-          adb root | tee evidence/adb-root.txt
-          adb wait-for-device
-          test "$(adb shell id -u | tr -d '\r')" = 0
+          # adbd can disconnect while Android finishes booting or restarts as root.
+          for i in $(seq 1 30); do
+            uid="$(timeout 8s adb shell id -u 2>/dev/null | tr -d '\r' || true)"
+            if [ "$uid" = 0 ]; then break; fi
+            timeout 8s adb root 2>&1 | tee -a evidence/adb-root.txt || true
+            sleep 2
+          done
+          test "$uid" = 0
+          test "$(timeout 15s adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          timeout 45s adb shell cmd package list packages "$p" > evidence/package-manager-ready.txt
           adb install apks/arc-emulator-29.apk | tee evidence/install-29.txt
           adb shell dumpsys package "$p" > evidence/package-29.txt
           grep -F 'versionCode=29' evidence/package-29.txt
@@ -128,7 +135,7 @@ jobs:
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
-          target: google_apis
+          target: default
           arch: x86_64
           script: bash "$RUNNER_TEMP/cover.sh"
       - uses: actions/upload-artifact@v4
