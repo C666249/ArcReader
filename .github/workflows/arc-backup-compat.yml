@@ -115,8 +115,8 @@ jobs:
           }
           DART
           cp old/test/arc_cross_version_backup_qa_test.dart new/test/
-          (cd old && flutter pub get --enforce-lockfile && ARC_BACKUP_MODE=export flutter test test/arc_cross_version_backup_qa_test.dart)
-          (cd new && flutter pub get --enforce-lockfile && ARC_BACKUP_MODE=import flutter test test/arc_cross_version_backup_qa_test.dart)
+          (cd old && flutter pub get && git diff --stat -- pubspec.lock && flutter pub get --enforce-lockfile && ARC_BACKUP_MODE=export flutter test test/arc_cross_version_backup_qa_test.dart)
+          (cd new && flutter pub get && git diff --stat -- pubspec.lock && flutter pub get --enforce-lockfile && ARC_BACKUP_MODE=import flutter test test/arc_cross_version_backup_qa_test.dart)
       - uses: actions/upload-artifact@v4
         with:
           name: arc-synthetic-backup-evidence
