@@ -235,9 +235,47 @@ jobs:
           adb exec-out screencap -p > evidence/system-installer.png
           adb shell dumpsys activity activities > evidence/installer-activity.txt
           grep -Ei '(topResumedActivity|mResumedActivity).*(packageinstaller|permissioncontroller)' evidence/installer-activity.txt
+          cat > "$RUNNER_TEMP/installer-positive.py" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          doc = ET.parse(sys.argv[1])
+          positive = []
+          for node in doc.iter('node'):
+              if node.get('package') != 'com.android.packageinstaller':
+                  continue
+              if node.get('text','').strip().casefold() not in {'update', 'install'}:
+                  continue
+              if node.get('clickable') != 'true' or node.get('enabled') != 'true':
+                  continue
+              match = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', node.get('bounds',''))
+              if match:
+                  x1,y1,x2,y2 = map(int, match.groups())
+                  if x2 > x1 and y2 > y1:
+                      positive.append(((x1+x2)//2, (y1+y2)//2))
+          if len(positive) != 1:
+              raise SystemExit('No unique enabled Android package installer Update button')
+          print(*positive[0])
+          PY
+          xy=''
+          for i in $(seq 1 10); do
+            timeout 12s adb shell uiautomator dump /sdcard/arc-installer.xml >/dev/null 2>&1 || true
+            adb exec-out cat /sdcard/arc-installer.xml > evidence/installer-dialog.xml 2>/dev/null || true
+            xy="$(python3 "$RUNNER_TEMP/installer-positive.py" evidence/installer-dialog.xml 2>/dev/null || true)"
+            if [[ -n "$xy" ]]; then break; fi
+            sleep 1
+          done
+          [[ "$xy" =~ ^[0-9]+\ [0-9]+$ ]]
+          adb exec-out screencap -p > evidence/installer-before-confirm.png
+          read -r x y <<< "$xy"
+          adb shell input tap "$x" "$y"
+          for i in $(seq 1 70); do
+            adb shell dumpsys package "$p" > evidence/package-30.txt
+            grep -Fq 'versionCode=30 ' evidence/package-30.txt && break
+            sleep 1
+          done
+          grep -F 'versionCode=30 ' evidence/package-30.txt
           adb exec-out cat "$marker" > evidence/marker-after.txt
           cmp evidence/marker-before.txt evidence/marker-after.txt
-          exit 0 # System installer is shown; no adb substitution for tapping Update.
+          adb shell input keyevent KEYCODE_HOME
           adb shell monkey -p "$p" -c android.intent.category.LAUNCHER 1
           for i in $(seq 1 30); do
             adb shell dumpsys activity activities > evidence/activity-30.txt
