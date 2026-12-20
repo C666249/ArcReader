@@ -289,14 +289,22 @@ jobs:
           grep -F 'versionCode=30 ' evidence/package-30.txt
           adb exec-out cat "$marker" > evidence/marker-after.txt
           cmp evidence/marker-before.txt evidence/marker-after.txt
+          echo "Verified in-app replacement and retained private test marker"
           adb shell input keyevent KEYCODE_HOME
-          adb shell monkey -p "$p" -c android.intent.category.LAUNCHER 1
-          for i in $(seq 1 30); do
+          adb shell am force-stop "$p"
+          adb shell monkey -p "$p" -c android.intent.category.LAUNCHER 1 | tee evidence/launch-30.txt
+          reader_rx='(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity'
+          for i in $(seq 1 60); do
             adb shell dumpsys activity activities > evidence/activity-30.txt
-            if grep -E '(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity' evidence/activity-30.txt; then break; fi
+            if grep -Eiq "$reader_rx" evidence/activity-30.txt; then break; fi
             sleep 1
           done
-          grep -E '(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity' evidence/activity-30.txt
+          if ! grep -Ei "$reader_rx" evidence/activity-30.txt; then
+            echo "::error::Replacement installed and marker retained, but launcher reopen could not be verified"
+            grep -Ei 'topResumedActivity|mResumedActivity|com.c666249.arc_reader' evidence/activity-30.txt | tail -30 || true
+            adb logcat -d -s ActivityTaskManager AndroidRuntime flutter | tail -120
+            exit 1
+          fi
           adb exec-out screencap -p > evidence/arc-30.png
           SH
       - uses: reactivecircus/android-emulator-runner@v2
