@@ -232,9 +232,19 @@ jobs:
           grep -x 'native-current=29' evidence/native-update.txt
           grep -x 'native-inspected=30' evidence/native-update.txt
           grep -x 'native-install-requested' evidence/native-update.txt
+          installer_rx='(topResumedActivity|mResumedActivity).*(packageinstaller|permissioncontroller)'
+          for i in $(seq 1 35); do
+            adb shell dumpsys activity activities > evidence/installer-activity.txt
+            if grep -Eiq "$installer_rx" evidence/installer-activity.txt; then break; fi
+            sleep 1
+          done
           adb exec-out screencap -p > evidence/system-installer.png
-          adb shell dumpsys activity activities > evidence/installer-activity.txt
-          grep -Ei '(topResumedActivity|mResumedActivity).*(packageinstaller|permissioncontroller)' evidence/installer-activity.txt
+          if ! grep -Ei "$installer_rx" evidence/installer-activity.txt; then
+            echo "::error::Android install intent was sent but no package installer became visible"
+            grep -Ei 'topResumedActivity|mResumedActivity|packageinstaller' evidence/installer-activity.txt || true
+            adb logcat -d -s ActivityTaskManager PackageInstaller AndroidRuntime | tail -90
+            exit 1
+          fi
           cat > "$RUNNER_TEMP/installer-positive.py" <<'PY'
           import re, sys, xml.etree.ElementTree as ET
           doc = ET.parse(sys.argv[1])
@@ -263,7 +273,11 @@ jobs:
             if [[ -n "$xy" ]]; then break; fi
             sleep 1
           done
-          [[ "$xy" =~ ^[0-9]+\ [0-9]+$ ]]
+          if ! [[ "$xy" =~ ^[0-9]+\ [0-9]+$ ]]; then
+            echo "::error::No unique enabled Update/Install action was found in the real Android installer"
+            python3 -c 'import sys,xml.etree.ElementTree as E; print([(n.get("package"),n.get("text"),n.get("resource-id"),n.get("clickable"),n.get("enabled")) for n in E.parse(sys.argv[1]).iter("node") if n.get("text")])' evidence/installer-dialog.xml || true
+            exit 1
+          fi
           adb exec-out screencap -p > evidence/installer-before-confirm.png
           read -r x y <<< "$xy"
           adb shell input tap "$x" "$y"
