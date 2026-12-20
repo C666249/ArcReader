@@ -1,0 +1,89 @@
+name: Arc Reader public Stable 2.2.18
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/arc-public-stable-2218.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: arc-reader-public-stable
+  cancel-in-progress: false
+jobs:
+  stable:
+    if: github.repository == 'C666249/ArcReader' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: C666249/ArcReader
+      APK_RUN: '50553840930'
+      APK_COMMIT: b851ed743785786c089f4fcba23e19dc87d97ffd
+      CERT_SHA: 3834120173adc847641bff5c596009c6d0c1959cd9a2f28151c0b82c904099bb
+      TAG: v2.2.18
+    steps:
+      - name: Verify pinned successful runs and that the repository is now public
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO" --jq '.private')" = false
+          test "$(gh api "repos/$REPO/actions/runs/$APK_RUN" --jq '.head_sha')" = "$APK_COMMIT"
+          for run in "$APK_RUN" 50567633379 50572982252 50575215859; do
+            test "$(gh api "repos/$REPO/actions/runs/$run" --jq '.conclusion')" = success
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          name: arc-2218-signed-candidate
+          path: verified
+          repository: C666249/ArcReader
+          run-id: '50553840930'
+          github-token: ${{ github.token }}
+      - name: Independently verify APK and publish Stable
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO" --jq '.private')" = false
+          sdk="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          apk="verified/ArcReader-V2.2.18-Stable-arm64.apk"
+          (cd verified && sha256sum --check SHA256SUMS)
+          "$sdk/aapt" dump badging "$apk" > verified/check-package.txt
+          grep -F "name='com.c666249.arc_reader' versionCode='29' versionName='2.2.18'" verified/check-package.txt
+          grep -F "'arm64-v8a'" verified/check-package.txt
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" > verified/check-cert.txt
+          grep -Fx "Number of signers: 1" verified/check-cert.txt
+          cert="$(sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer:?) certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$/\2/p' verified/check-cert.txt)"
+          test "$cert" = "$CERT_SHA"
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ArcReader-VersionCode: 29
+
+          ### 2.2.18 Stable
+          - Arc Reader 独立 Flutter 工程，保留现有阅读体验、数据兼容格式和预置书源管理。
+          - 十并发小说章节下载；设置中的 APK 更新支持四路 Range、单路回退、速度和进度、完整性与签名校验。持久下载暂停续传尚未提供。
+          - 这是新固定签名的首个正式版。旧签名的 2.2.17 不能直接覆盖，请先导出备份并单独保留原始书籍。从 2.2.18 起，后续同签名且构建号更高的正式版可通过应用内更新覆盖。
+          - 合成书架、进度和书签的跨版本恢复通过；同签名更新已在安卓模拟器验证，不代表真实手机书库已迁移。
+          NOTES
+          gh release create "$TAG" \
+            verified/ArcReader-V2.2.18-Stable-arm64.apk verified/SHA256SUMS \
+            --repo "$REPO" --target "$APK_COMMIT" --latest \
+            --title 'Arc Reader V2.2.18 Stable' --notes-file "$RUNNER_TEMP/notes.md"
+          gh release view "$TAG" --repo "$REPO" --json url,isPrerelease,assets
+
+      - name: Verify the unauthenticated app update endpoint and download
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/$REPO/releases/latest"
+          for n in $(seq 1 8); do
+            if curl -fsS "$api" -o "$RUNNER_TEMP/latest.json" &&
+               jq -e --arg tag "$TAG" '.tag_name == $tag and (.draft|not) and (.prerelease|not)' "$RUNNER_TEMP/latest.json" >/dev/null; then
+              break
+            fi
+            sleep 3
+          done
+          jq -e --arg tag "$TAG" '.tag_name == $tag and (.draft|not) and (.prerelease|not) and (.body | split("\n") | index("ArcReader-VersionCode: 29") != null)' "$RUNNER_TEMP/latest.json"
+          asset="$(jq -cer '.assets[] | select(.name=="ArcReader-V2.2.18-Stable-arm64.apk")' "$RUNNER_TEMP/latest.json")"
+          digest="$(jq -er '.digest | select(startswith("sha256:")) | sub("^sha256:";"")' <<< "$asset")"
+          expected="$(cut -d ' ' -f1 verified/SHA256SUMS)"
+          test "$digest" = "$expected"
+          url="$(jq -er .browser_download_url <<< "$asset")"
+          test "$url" = "https://github.com/$REPO/releases/download/$TAG/ArcReader-V2.2.18-Stable-arm64.apk"
+          curl -fsSL --retry 2 "$url" -o "$RUNNER_TEMP/public.apk"
+          test "$(sha256sum "$RUNNER_TEMP/public.apk" | cut -d ' ' -f1)" = "$expected"
+          echo "Anonymous GitHub update metadata, APK download and SHA-256 verified."
