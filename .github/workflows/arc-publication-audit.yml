@@ -1,0 +1,64 @@
+name: Arc Reader publication safety audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/arc-publication-audit.yml']
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    if: github.repository == 'C666249/ArcReader'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check all reachable source history without printing suspected values
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, subprocess
+          objects = subprocess.check_output(['git','rev-list','--objects','--all']).splitlines()
+          forbidden = re.compile(rb'(?:^|/)(?:[^/]*\.(?:jks|keystore|p12|pfx)|key\.properties|\.env(?:\.production|\.local)?)$', re.I)
+          patterns = [
+              re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED |DSA )?PRIVATE KEY-----'),
+              re.compile(rb'\bgh[pousr]_[A-Za-z0-9]{36,255}\b|\bgithub_pat_[A-Za-z0-9_]{50,255}\b'),
+              re.compile(rb'\bAKIA[0-9A-Z]{16}\b'),
+          ]
+          rows = [x.split(b' ',1) for x in objects if b' ' in x]
+          args = b''.join(x[0]+b'\n' for x in rows)
+          proc = subprocess.Popen(['git','cat-file','--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+          from threading import Thread
+          def write():
+              with proc.stdin:
+                  proc.stdin.write(args)
+          t = Thread(target=write)
+          t.start()
+          problems = []
+          total = 0
+          for oid,path in rows:
+              info = proc.stdout.readline().split()
+              if len(info) != 3:
+                  raise SystemExit('Unexpected git object audit response')
+              objtype, size = info[1], int(info[2])
+              data = proc.stdout.read(size)
+              if len(data) != size or proc.stdout.read(1) != b'\n':
+                  raise SystemExit('Truncated audit object')
+              if objtype != b'blob':
+                  continue
+              total += 1
+              if forbidden.search(path):
+                  problems.append(('sensitive filename', path))
+              for index, pattern in enumerate(patterns):
+                  if pattern.search(data):
+                      problems.append((f'sensitive content pattern {index}', path))
+          t.join()
+          if proc.wait():
+              raise SystemExit('Git object audit failed')
+          print(f'Audited {total} unique blobs across branch and tag history.')
+          for kind, path in sorted(set(problems)):
+              print(kind + ': ' + repr(path.decode('utf-8', 'replace')))
+          if problems:
+              raise SystemExit('Sensitive candidate detected; keep the repository private until reviewed.')
+          PY
