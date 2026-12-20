@@ -1,0 +1,68 @@
+name: Arc Reader owner-only APK candidate handoff
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/arc-owner-candidate.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: arc-reader-owner-candidate
+  cancel-in-progress: false
+jobs:
+  owner-handoff:
+    if: github.repository == 'C666249/ArcReader' && github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: C666249/ArcReader
+      APK_RUN: '50553840930'
+      APK_COMMIT: b851ed743785786c089f4fcba23e19dc87d97ffd
+      CERT_SHA: 3834120173adc847641bff5c596009c6d0c1959cd9a2f28151c0b82c904099bb
+      TAG: v2.2.18-rc.1
+    steps:
+      - name: Verify pinned successful runs and that the repository is still private
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO" --jq '.private')" = true
+          test "$(gh api "repos/$REPO/actions/runs/$APK_RUN" --jq '.head_sha')" = "$APK_COMMIT"
+          for run in "$APK_RUN" 50567633379 50572982252; do
+            test "$(gh api "repos/$REPO/actions/runs/$run" --jq '.conclusion')" = success
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          name: arc-2218-signed-candidate
+          path: verified
+          repository: C666249/ArcReader
+          run-id: '50553840930'
+          github-token: ${{ github.token }}
+      - name: Independently verify APK and create a private prerelease
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO" --jq '.private')" = true
+          sdk="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          apk="verified/ArcReader-V2.2.18-Stable-arm64.apk"
+          (cd verified && sha256sum --check SHA256SUMS)
+          "$sdk/aapt" dump badging "$apk" > verified/check-package.txt
+          grep -F "name='com.c666249.arc_reader' versionCode='29' versionName='2.2.18'" verified/check-package.txt
+          grep -F "'arm64-v8a'" verified/check-package.txt
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" > verified/check-cert.txt
+          grep -Fx "Number of signers: 1" verified/check-cert.txt
+          cert="$(sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer:?) certificate SHA-256 digest: ([0-9a-fA-F]{64})\r?$/\2/p' verified/check-cert.txt)"
+          test "$cert" = "$CERT_SHA"
+          mv "$apk" verified/ArcReader-V2.2.18-Private-arm64.apk
+          (cd verified && sha256sum ArcReader-V2.2.18-Private-arm64.apk > SHA256SUMS)
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          Arc Reader 2.2.18（29），仅供私有仓库授权成员手动下载。不是公开 Stable 更新，应用内不会将其识别为正式更新。
+
+          - 新的固定签名不能覆盖旧签名的 2.2.17。不要为安装此包随意卸载旧版；先将备份 JSON 存到应用外，并单独保存原始书籍。
+          - 十并发章节下载；APK 更新下载支持四路 Range 与单路回退、实时网速、校验和错误提示。持久暂停续传尚未完成。
+          - 本地 HTTPS 模拟器通过同签名更新、系统确认、重开和合成数据保留；不是用户手机或真实书库测试。独立测试通过合成书架、阅读位置和书签的旧版备份导出与新版恢复。离线正文和账号不在备份内。
+          - 公开分发与匿名更新仍待预置书源与第三方授权核实。保留原始许可及署名。
+          NOTES
+          gh release create "$TAG" \
+            verified/ArcReader-V2.2.18-Private-arm64.apk verified/SHA256SUMS \
+            --repo "$REPO" --target "$APK_COMMIT" --prerelease --latest=false \
+            --title 'Arc Reader V2.2.18（29）· 私有安装版' --notes-file "$RUNNER_TEMP/notes.md"
+          gh release view "$TAG" --repo "$REPO" --json url,isPrerelease,assets
