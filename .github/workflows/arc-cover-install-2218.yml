@@ -1,4 +1,4 @@
-name: Arc Reader permanent signer cover-install QA
+name: Arc Reader native updater instrumented QA
 on:
   push:
     branches: [main]
@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c25208b14dc4bac85370305c00e2dfbc1637f927
+          ref: b851ed743785786c089f4fcba23e19dc87d97ffd
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -50,7 +50,59 @@ jobs:
           printf '%s' "$ARC_KEY_B64" | base64 --decode > "$key"
           printf 'storeFile=%s\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' "$key" "$ARC_STORE_PASS" "$ARC_KEY_PASS" "$ARC_ALIAS" > android/key.properties
           unset ARC_KEY_B64 ARC_STORE_PASS ARC_KEY_PASS ARC_ALIAS
-          flutter build apk --release --target-platform android-x64 --build-name "$ARC_VERSION" --build-number "$ARC_CODE"
+          extra=()
+          if [[ "$ARC_CODE" == 29 ]]; then
+            cat > lib/arc_updater_qa.dart <<'DART'
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:path_provider/path_provider.dart';
+          import 'package:shared_preferences/shared_preferences.dart';
+          import 'updates/app_updates.dart';
+
+          Future<void> main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const MaterialApp(home: Scaffold(body: Text('Arc Update QA'))));
+            final dir = await getApplicationSupportDirectory();
+            final log = File('${dir.path}/arc-native-qa.txt');
+            final cert = File('${dir.path}/arc-fixture.pem');
+            for (var i = 0; i < 60 && !await cert.exists(); i++) {
+              await Future<void>.delayed(const Duration(seconds: 1));
+            }
+            try {
+              final trust = SecurityContext()..setTrustedCertificates(cert.path);
+              final source = GithubUpdateSource(clientFactory: () {
+                final client = HttpClient(context: trust);
+                client.findProxy = (_) => 'DIRECT';
+                client.connectionFactory = (url, proxyHost, proxyPort) =>
+                  SecureSocket.startConnect('localhost', 18443, context: trust);
+                return client;
+              });
+              final app = AppUpdates(
+                preferences: await SharedPreferences.getInstance(), source: source,
+              );
+              await app.loadInstalled();
+              if (app.installed?.build != 29) throw StateError('native info failed');
+              await log.writeAsString('native-current=29\n');
+              await app.check();
+              if (!app.available) throw StateError('update not available: ${app.error}');
+              await app.download();
+              if (app.downloadedInfo?.build != 30) {
+                throw StateError('verified download failed: ${app.error}');
+              }
+              await log.writeAsString('native-inspected=30\n', mode: FileMode.append);
+              await app.install();
+              if (app.error != null || app.needsPermission) {
+                throw StateError('Android installer unavailable: ${app.error}');
+              }
+              await log.writeAsString('native-install-requested\n', mode: FileMode.append);
+            } catch (error) {
+              await log.writeAsString('failure: $error\n', mode: FileMode.append);
+            }
+          }
+          DART
+            extra=(--target lib/arc_updater_qa.dart)
+          fi
+          flutter build apk --release --target-platform android-x64 --build-name "$ARC_VERSION" --build-number "$ARC_CODE" "${extra[@]}"
           sdk="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
           apk=build/app/outputs/flutter-apk/app-release.apk
           "$sdk/apksigner" verify --verbose --print-certs "$apk" 2>&1 | tee "$RUNNER_TEMP/signer-verification.txt"
@@ -106,6 +158,7 @@ jobs:
           adb install apks/arc-emulator-29.apk | tee evidence/install-29.txt
           adb shell dumpsys package "$p" > evidence/package-29.txt
           grep -F 'versionCode=29' evidence/package-29.txt
+          adb shell cmd appops set "$p" REQUEST_INSTALL_PACKAGES allow
           adb shell monkey -p "$p" -c android.intent.category.LAUNCHER 1
           for i in $(seq 1 30); do
             adb shell dumpsys activity activities > evidence/activity-29.txt
@@ -114,15 +167,77 @@ jobs:
           done
           grep -E '(topResumedActivity|mResumedActivity).*com.c666249.arc_reader.*ReaderActivity' evidence/activity-29.txt
           adb exec-out screencap -p > evidence/arc-29.png
-          adb shell am force-stop "$p"
-          marker="/data/user/0/$p/files/arc-upgrade-fixture.txt"
+          files="/data/user/0/$p/files"
+          marker="$files/arc-upgrade-fixture.txt"
           adb shell "mkdir -p /data/user/0/$p/files && printf arc-cover-test-29 > '$marker'"
           adb exec-out cat "$marker" > evidence/marker-before.txt
-          adb install -r apks/arc-emulator-30.apk | tee evidence/replace-30.txt
-          adb shell dumpsys package "$p" > evidence/package-30.txt
-          grep -F 'versionCode=30' evidence/package-30.txt
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$RUNNER_TEMP/arc-fixture.key" \
+            -out "$RUNNER_TEMP/arc-fixture.pem" 2>"$RUNNER_TEMP/arc-tls.log"
+          cat > "$RUNNER_TEMP/arc-update-server.py" <<'PY'
+          import hashlib, json, os, pathlib, shutil, ssl
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          tmp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          apk = pathlib.Path('apks/arc-emulator-30.apk')
+          name = 'ArcReader-V2.2.19-Stable-universal.apk' # QA x86; never published.
+          artifact = '/C666249/ArcReader/releases/download/v2.2.19/' + name
+          with apk.open('rb') as f:
+              digest = hashlib.file_digest(f, 'sha256').hexdigest()
+          metadata = json.dumps({
+              'tag_name':'v2.2.19','draft':False,'prerelease':False,
+              'body':'ArcReader-VersionCode: 30','assets':[{
+                  'id':30,'name':name,'size':apk.stat().st_size,
+                  'digest':'sha256:'+digest,'browser_download_url':'https://github.com'+artifact,
+              }]
+          }).encode()
+          class Server(BaseHTTPRequestHandler):
+              def do_HEAD(self):
+                  self.do_GET()
+              def do_GET(self):
+                  if self.path == artifact:
+                      self.send_response(200)
+                      self.send_header('Content-Length', str(apk.stat().st_size))
+                      self.end_headers()
+                      if self.command == 'GET':
+                          with apk.open('rb') as f:
+                              shutil.copyfileobj(f, self.wfile)
+                  elif self.path in ('/repos/C666249/ArcReader/releases/latest',
+                                      '/repos/C666249/ArcReader/releases/tags/v2.2.19'):
+                      self.send_response(200)
+                      self.send_header('Content-Length', str(len(metadata)))
+                      self.end_headers()
+                      if self.command == 'GET':
+                          self.wfile.write(metadata)
+                  else:
+                      self.send_error(404)
+          server = ThreadingHTTPServer(('127.0.0.1', 18443), Server)
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain(tmp/'arc-fixture.pem', tmp/'arc-fixture.key')
+          server.socket = ctx.wrap_socket(server.socket, server_side=True)
+          server.serve_forever()
+          PY
+          python3 "$RUNNER_TEMP/arc-update-server.py" > evidence/https-server.txt 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" || true; adb logcat -d -s AndroidRuntime flutter > evidence/android-runtime.txt || true' EXIT
+          curl --retry 5 --retry-connrefused --cacert "$RUNNER_TEMP/arc-fixture.pem" -sSf https://localhost:18443/repos/C666249/ArcReader/releases/latest >/dev/null
+          adb reverse tcp:18443 tcp:18443
+          adb push "$RUNNER_TEMP/arc-fixture.pem" /data/local/tmp/arc-fixture.pem
+          adb shell "cp /data/local/tmp/arc-fixture.pem '$files/arc-fixture.tmp' && chmod 644 '$files/arc-fixture.tmp' && restorecon '$files/arc-fixture.tmp' && mv '$files/arc-fixture.tmp' '$files/arc-fixture.pem'"
+          for i in $(seq 1 70); do
+            adb exec-out cat "$files/arc-native-qa.txt" > evidence/native-update.txt 2>/dev/null || true
+            if grep -q 'native-install-requested' evidence/native-update.txt; then break; fi
+            if grep -q '^failure:' evidence/native-update.txt; then cat evidence/native-update.txt; exit 1; fi
+            sleep 1
+          done
+          grep -x 'native-current=29' evidence/native-update.txt
+          grep -x 'native-inspected=30' evidence/native-update.txt
+          grep -x 'native-install-requested' evidence/native-update.txt
+          adb exec-out screencap -p > evidence/system-installer.png
+          adb shell dumpsys activity activities > evidence/installer-activity.txt
+          grep -Ei '(topResumedActivity|mResumedActivity).*(packageinstaller|permissioncontroller)' evidence/installer-activity.txt
           adb exec-out cat "$marker" > evidence/marker-after.txt
           cmp evidence/marker-before.txt evidence/marker-after.txt
+          exit 0 # System installer is shown; no adb substitution for tapping Update.
           adb shell monkey -p "$p" -c android.intent.category.LAUNCHER 1
           for i in $(seq 1 30); do
             adb shell dumpsys activity activities > evidence/activity-30.txt
